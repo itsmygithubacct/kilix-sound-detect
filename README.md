@@ -157,6 +157,14 @@ both vendored and pinned. At runtime: the `ffmpeg` binary, a Python with a
 TFLite or ONNX runtime for the bundled classifier, and any of `paplay`,
 `ffplay` or `aplay` if you want to hear a clip.
 
+```sh
+uv venv ~/.local/gpu_terminal/kilix-sound-detect/venv
+uv pip install --python ~/.local/gpu_terminal/kilix-sound-detect/venv \
+   ai-edge-litert numpy
+```
+
+`python3 -m venv` and `pip` do the same job if uv is not around.
+
 ## Files
 
 Everything it writes lives under `~/.local/gpu_terminal/kilix-sound-detect/` —

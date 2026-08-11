@@ -206,10 +206,14 @@ The core links no ML runtime — the listener is a subprocess, which is the whol
 point. It needs a Python with a TFLite runtime in it:
 
 ```sh
-python3 -m venv ~/.local/gpu_terminal/kilix-sound-detect/venv
-~/.local/gpu_terminal/kilix-sound-detect/venv/bin/pip install ai-edge-litert numpy
+uv venv ~/.local/gpu_terminal/kilix-sound-detect/venv
+uv pip install --python ~/.local/gpu_terminal/kilix-sound-detect/venv \
+   ai-edge-litert numpy
 kilix-listen model               # verifies the sha256 and writes provenance
 ```
+
+`python3 -m venv` and `pip` do the same job; uv is only faster, and both
+leave an ordinary virtualenv behind that either can maintain.
 
 Then say which Python to use. `KILIX_SOUND_CLASSIFIER` is the one place that
 says where inference runs, and it is deliberately an environment variable
