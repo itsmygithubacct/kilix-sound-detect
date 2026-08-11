@@ -290,6 +290,10 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         argv[count++] = (char *)"-";
         argv[count] = NULL;
         (void)execvp("ffmpeg", argv);
+        /* Same reasoning as the classifier: the log is the only place
+         * this can still be said. */
+        (void)dprintf(STDERR_FILENO, "kilix-sound-detect: cannot run "
+                                     "ffmpeg: %s\n", strerror(errno));
         _exit(127);
     }
     (void)close(pipes[1]);
@@ -298,6 +302,8 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 }
 
 /* -------------------------------- lifetime ------------------------------- */
+
+static void reap(pid_t child);
 
 bool ksd_open(
     ksd_listener **out, const char *source, const ksd_options *options)
@@ -311,6 +317,7 @@ bool ksd_open(
     ksd_listener *listener;
     int to_child[2];
     int from_child[2];
+    int status[2];
 
     if (out == NULL) {
         return false;
@@ -367,10 +374,23 @@ bool ksd_open(
         free(listener);
         return false;
     }
+    /*
+     * Close-on-exec, so a successful exec closes it and the parent reads
+     * end-of-file.  Anything that arrives instead is the errno that
+     * stopped it.
+     */
+    if (pipe(status) != 0) {
+        (void)close(to_child[0]); (void)close(to_child[1]);
+        (void)close(from_child[0]); (void)close(from_child[1]);
+        free(listener);
+        return false;
+    }
+    (void)fcntl(status[1], F_SETFD, FD_CLOEXEC);
     listener->classifier = fork();
     if (listener->classifier < 0) {
         (void)close(to_child[0]); (void)close(to_child[1]);
         (void)close(from_child[0]); (void)close(from_child[1]);
+        (void)close(status[0]); (void)close(status[1]);
         free(listener);
         return false;
     }
@@ -397,10 +417,51 @@ bool ksd_open(
         }
         child_argv[count] = NULL;
         (void)execvp(child_argv[0], child_argv);
+        /*
+         * Exec failed, and this is the only moment anything knows why.
+         *
+         * Said twice on purpose: down the status pipe so ksd_open() can
+         * fail immediately with a reason, and into the log so there is a
+         * record even if nobody was reading.  Losing this is how a
+         * missing interpreter becomes "the classifier stopped reading"
+         * several seconds later, with an empty log and no clue.
+         */
+        {
+            const int reason = errno;
+
+            /* The log first, then the signal: the parent returns as soon
+             * as it reads this, and a caller that looks at the log then
+             * would otherwise find it empty. */
+            (void)dprintf(STDERR_FILENO,
+                          "kilix-sound-detect: cannot run %s: %s\n",
+                          child_argv[0], strerror(reason));
+            (void)write(status[1], &reason, sizeof(reason));
+        }
         _exit(127);
     }
     (void)close(to_child[0]);
     (void)close(from_child[1]);
+    (void)close(status[1]);
+    {
+        int reason = 0;
+        const ssize_t got = read(status[0], &reason, sizeof(reason));
+
+        (void)close(status[0]);
+        if (got == (ssize_t)sizeof(reason)) {
+            /*
+             * It never started.  Failing here beats a listener that looks
+             * open and reports a broken pipe on the first window a second
+             * later - and the child has already written what stopped it
+             * to the classifier log, which is where the answer was
+             * missing.  `*out` stays NULL, as on every other failure.
+             */
+            (void)close(to_child[1]);
+            (void)close(from_child[0]);
+            reap(listener->classifier);
+            free(listener);
+            return false;
+        }
+    }
     listener->to_child = to_child[1];
     listener->from_child = from_child[0];
 

@@ -196,6 +196,7 @@ static bool test_the_allowlist_names_what_it_knows(void)
 static bool test_a_missing_classifier_is_survivable(void)
 {
     static const char *const MISSING[] = {"kilix-no-such-classifier", NULL};
+    static const char *const LOG = "build/test-listen-classify.log";
     ksd_options options;
     ksd_listener *listener = NULL;
     ksd_event events[4];
@@ -206,18 +207,34 @@ static bool test_a_missing_classifier_is_survivable(void)
     ksd_options_init(&options);
     options.argv = MISSING;
     options.log_path = "build/test-listen-ffmpeg.log";
+    options.classifier_log_path = LOG;
     options.timeout_seconds = 2;
-    CHECK(ksd_open(&listener, audio_path, &options));
-    while (time(NULL) < deadline) {
-        if (!ksd_step(listener, events, 4u, &count) &&
-            ksd_error(listener) != NULL) {
-            reported = true;
-            break;
-        }
+    (void)remove(LOG);
+    /*
+     * Refused at open, not several seconds later.
+     *
+     * This used to succeed and surface as "the classifier stopped
+     * reading" on the first window, with nothing in the log - which on a
+     * recorder running three cameras read as a model that had crashed
+     * rather than one that was never there.
+     */
+    CHECK(!ksd_open(&listener, audio_path, &options));
+    CHECK(listener == NULL);
+    /* ...and the reason is on the record, naming the command. */
+    {
+        FILE *log = fopen(LOG, "r");
+        char line[512] = "";
+
+        CHECK(log != NULL);
+        reported = fgets(line, (int)sizeof(line), log) != NULL;
+        (void)fclose(log);
+        CHECK(reported);
+        CHECK(strstr(line, "kilix-no-such-classifier") != NULL);
+        CHECK(strstr(line, "rtsp") == NULL);
     }
-    CHECK(reported);
-    CHECK(strstr(ksd_error(listener), "rtsp") == NULL);
-    ksd_close(listener);
+    (void)events;
+    (void)count;
+    (void)deadline;
     return true;
 }
 
