@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ERROR_MAX 160
@@ -416,24 +417,46 @@ bool ksd_open(
     return true;
 }
 
-void ksd_close(ksd_listener *listener)
+/*
+ * Ask, wait, insist.
+ *
+ * A plain kill-and-wait can hang forever, and does: a model mid-inference
+ * on a busy machine does not return to its interpreter to notice a
+ * signal, and a three-camera view that could not be quit was traced to
+ * exactly this wait.  A program that cannot be closed is worse than a
+ * child that had to be killed, so the wait is bounded and then it is not
+ * a request any more.
+ */
+static void reap(pid_t child)
 {
     int status;
 
+    if (child <= 0) {
+        return;
+    }
+    (void)kill(child, SIGTERM);
+    for (int waited = 0; waited < 2000; waited += 20) {
+        struct timespec pause = {0, 20 * 1000 * 1000};
+
+        if (waitpid(child, &status, WNOHANG) == child) {
+            return;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, &status, 0);
+}
+
+void ksd_close(ksd_listener *listener)
+{
     if (listener == NULL) {
         return;
     }
     if (listener->audio_fd >= 0) { (void)close(listener->audio_fd); }
     if (listener->to_child >= 0) { (void)close(listener->to_child); }
     if (listener->from_child >= 0) { (void)close(listener->from_child); }
-    if (listener->ffmpeg > 0) {
-        (void)kill(listener->ffmpeg, SIGTERM);
-        (void)waitpid(listener->ffmpeg, &status, 0);
-    }
-    if (listener->classifier > 0) {
-        (void)kill(listener->classifier, SIGTERM);
-        (void)waitpid(listener->classifier, &status, 0);
-    }
+    reap(listener->ffmpeg);
+    reap(listener->classifier);
     free(listener);
 }
 
