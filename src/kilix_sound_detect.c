@@ -48,6 +48,7 @@ struct ksd_listener {
     float scores[KSD_CLASS_COUNT];
     float level;
     uint64_t windows;
+    uint64_t dropped;
     char error[ERROR_MAX];
 };
 
@@ -515,8 +516,23 @@ bool ksd_step(
         }
         listener->filled = 0u;
         {
+            struct pollfd writable = {listener->to_child, POLLOUT, 0};
             size_t offset = 0u;
 
+            /*
+             * A classifier that is behind gets its window dropped rather
+             * than the caller blocked.
+             *
+             * This is a real-time signal: the newest second is what
+             * matters and a stale one is not worth stalling a live view
+             * for.  Blocking here is not hypothetical - three of these
+             * beside an object detector on a laptop is enough, and it
+             * wedged a three-camera view solid until this was bounded.
+             */
+            if (poll(&writable, 1u, 0) <= 0) {
+                listener->dropped++;
+                return false;
+            }
             while (offset < want) {
                 const ssize_t put = write(listener->to_child, raw + offset,
                                           want - offset);
@@ -527,6 +543,17 @@ bool ksd_step(
                 }
                 if (put < 0 && errno == EINTR) {
                     continue;
+                }
+                if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    struct pollfd more = {listener->to_child, POLLOUT, 0};
+
+                    /* Mid-window there is nowhere to put the rest, so
+                     * this one waits - bounded by the same timeout the
+                     * reply gets, because half a window in the pipe is
+                     * not something to abandon. */
+                    if (poll(&more, 1u, listener->timeout_ms) > 0) {
+                        continue;
+                    }
                 }
                 return fail(listener, "the classifier stopped reading");
             }
@@ -607,4 +634,9 @@ float ksd_level(const ksd_listener *listener)
 uint64_t ksd_windows(const ksd_listener *listener)
 {
     return listener == NULL ? 0u : listener->windows;
+}
+
+uint64_t ksd_dropped(const ksd_listener *listener)
+{
+    return listener == NULL ? 0u : listener->dropped;
 }

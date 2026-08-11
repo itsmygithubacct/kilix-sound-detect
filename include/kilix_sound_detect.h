@@ -203,6 +203,16 @@ float ksd_level(const ksd_listener *listener);
 /* How many windows have been classified since opening. */
 uint64_t ksd_windows(const ksd_listener *listener);
 
+/*
+ * How many windows were thrown away because the classifier was not ready
+ * to take one.
+ *
+ * Not an error and not silent: a caller running several of these beside a
+ * detector will drop some, and the number is how you find out that the
+ * machine is over-subscribed rather than that the room went quiet.
+ */
+uint64_t ksd_dropped(const ksd_listener *listener);
+
 #ifdef __cplusplus
 }
 #endif
