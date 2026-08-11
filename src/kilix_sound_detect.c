@@ -1,0 +1,610 @@
+/*
+ * Two subprocesses and a window.
+ *
+ * ffmpeg pulls audio and writes raw samples down a pipe; the classifier
+ * reads a fixed window from us and writes a fixed reply back.  Both are
+ * supervised the same way, and both dying is a degradation rather than a
+ * fault: whatever is using this should keep working deaf rather than stop.
+ */
+
+#include "kilix_sound_detect.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define ERROR_MAX 160
+
+/*
+ * Words allowed in the classifier command.  Enough for a virtualenv
+ * python, the tool, a model path and a flag; longer is refused before the
+ * fork rather than truncated, because a silently shortened command line
+ * runs *something*, and working out which is nobody's afternoon.
+ */
+#define KSD_ARGV_MAX 15
+
+/* The environment variable that says where inference runs.  A property of
+ * the host, not of any one caller, which is why it is not an option. */
+#define KSD_CLASSIFIER_ENV "KILIX_SOUND_CLASSIFIER"
+#define KSD_CLASSIFIER_NAME "kilix-listen-classify"
+
+struct ksd_listener {
+    pid_t ffmpeg;
+    pid_t classifier;
+    int audio_fd;
+    int to_child;
+    int from_child;
+    float min_score;
+    int timeout_ms;
+    bool broken;
+    int16_t window[KSD_WINDOW];
+    size_t filled;
+    float scores[KSD_CLASS_COUNT];
+    float level;
+    uint64_t windows;
+    char error[ERROR_MAX];
+};
+
+static const char *const LABELS[KSD_CLASS_COUNT] = {
+    "speech", "shout", "dog", "glass", "alarm", "siren", "gunshot",
+    "vehicle", "knock"
+};
+
+const char *ksd_label(int class_id)
+{
+    if (class_id < 0 || class_id >= (int)KSD_CLASS_COUNT) {
+        return NULL;
+    }
+    return LABELS[class_id];
+}
+
+int ksd_class_from_name(const char *name)
+{
+    if (name == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < (int)KSD_CLASS_COUNT; i++) {
+        if (strcmp(LABELS[i], name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool fail(ksd_listener *listener, const char *reason)
+{
+    if (listener != NULL) {
+        (void)snprintf(listener->error, sizeof(listener->error), "%s",
+                       reason);
+        listener->broken = true;
+    }
+    return false;
+}
+
+const char *ksd_error(const ksd_listener *listener)
+{
+    if (listener == NULL || listener->error[0] == '\0') {
+        return NULL;
+    }
+    return listener->error;
+}
+
+void ksd_options_init(ksd_options *options)
+{
+    if (options == NULL) {
+        return;
+    }
+    (void)memset(options, 0, sizeof(*options));
+    options->min_score = 0.5f;
+    options->timeout_seconds = 5;
+}
+
+/* ------------------------- finding the classifier ------------------------ */
+
+/*
+ * Where the bundled tool is, preferring one that travels with this
+ * program.
+ *
+ * `make install` puts it beside the binary, but a checkout run in place
+ * has nothing on PATH at all.  Looking next to the executable, then in the
+ * checkout's tools/, then falling back to a bare name means "no
+ * classifier" comes to mean the model is missing rather than the script.
+ */
+void ksd_bundled_tool(const char *name, char *out, size_t size)
+{
+    char self[1024];
+    ssize_t length;
+    char *slash;
+    char beside[1200];
+    char in_tools[1200];
+
+    (void)snprintf(out, size, "%s", name);
+    length = readlink("/proc/self/exe", self, sizeof(self) - 1u);
+    if (length <= 0) {
+        return;
+    }
+    self[length] = '\0';
+    slash = strrchr(self, '/');
+    if (slash == NULL) {
+        return;
+    }
+    *slash = '\0';
+    (void)snprintf(beside, sizeof(beside), "%s/%s", self, name);
+    (void)snprintf(in_tools, sizeof(in_tools), "%s/../tools/%s", self, name);
+    if (access(beside, X_OK) == 0 && strlen(beside) < size) {
+        (void)snprintf(out, size, "%s", beside);
+    } else if (access(in_tools, X_OK) == 0 && strlen(in_tools) < size) {
+        (void)snprintf(out, size, "%s", in_tools);
+    }
+}
+
+/*
+ * Split an environment variable into argv, in place in `storage`.
+ *
+ * Split on spaces with no quoting: a path containing a space needs a
+ * wrapper script, which is a smaller surprise than half-implemented shell
+ * quoting that works until it does not.
+ */
+static bool argv_from_env(const char *variable, char *storage,
+                          size_t storage_size, const char **argv,
+                          size_t capacity)
+{
+    const char *value = getenv(variable);
+    size_t count = 0u;
+    char *at;
+
+    if (value == NULL || value[0] == '\0' || strlen(value) >= storage_size) {
+        return false;
+    }
+    (void)snprintf(storage, storage_size, "%s", value);
+    at = storage;
+    while (*at != '\0') {
+        while (*at == ' ' || *at == '\t') {
+            at++;
+        }
+        if (*at == '\0') {
+            break;
+        }
+        if (count + 1u >= capacity) {
+            return false;
+        }
+        argv[count++] = at;
+        while (*at != '\0' && *at != ' ' && *at != '\t') {
+            at++;
+        }
+        if (*at != '\0') {
+            *at++ = '\0';
+        }
+    }
+    if (count == 0u) {
+        return false;
+    }
+    argv[count] = NULL;
+    return true;
+}
+
+/* ------------------------------ the sources ------------------------------ */
+
+/*
+ * How to say "the microphone" to ffmpeg.
+ *
+ * A file and an RTSP url are just `-i <thing>`; a capture device is not,
+ * and making the caller know that would mean every caller knowing it.
+ * `mic` is the spelling a person would guess.
+ */
+static bool source_is_microphone(const char *source, const char **device)
+{
+    if (strcmp(source, "mic") == 0 || strcmp(source, "pulse") == 0 ||
+        strcmp(source, "default") == 0) {
+        *device = "default";
+        return true;
+    }
+    if (strncmp(source, "pulse:", 6) == 0 && source[6] != '\0') {
+        *device = source + 6;
+        return true;
+    }
+    return false;
+}
+
+static pid_t spawn_ffmpeg(const char *source, const char *log_path,
+                          int *out_fd)
+{
+    int pipes[2];
+    pid_t child;
+
+    if (pipe(pipes) != 0) {
+        return -1;
+    }
+    child = fork();
+    if (child < 0) {
+        (void)close(pipes[0]);
+        (void)close(pipes[1]);
+        return -1;
+    }
+    if (child == 0) {
+        const char *device = NULL;
+        char rate[16];
+        char *argv[24];
+        size_t count = 0u;
+
+        (void)snprintf(rate, sizeof(rate), "%d", KSD_RATE);
+        (void)dup2(pipes[1], STDOUT_FILENO);
+        (void)close(pipes[0]);
+        (void)close(pipes[1]);
+        if (log_path != NULL) {
+            const int log = open(log_path, O_WRONLY | O_CREAT | O_APPEND,
+                                 0600);
+
+            if (log >= 0) {
+                (void)dup2(log, STDERR_FILENO);
+                (void)close(log);
+            }
+        } else {
+            const int null_fd = open("/dev/null", O_WRONLY);
+
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDERR_FILENO);
+                (void)close(null_fd);
+            }
+        }
+        argv[count++] = (char *)"ffmpeg";
+        argv[count++] = (char *)"-hide_banner";
+        argv[count++] = (char *)"-loglevel";
+        argv[count++] = (char *)"warning";
+        argv[count++] = (char *)"-nostdin";
+        if (source_is_microphone(source, &device)) {
+            argv[count++] = (char *)"-f";
+            argv[count++] = (char *)"pulse";
+            argv[count++] = (char *)"-i";
+            argv[count++] = (char *)device;
+        } else {
+            /*
+             * Only for an RTSP input.  ffmpeg refuses a demuxer option the
+             * demuxer does not have - "Option rtsp_transport not found"
+             * and exit 1 - so passing it unconditionally would mean this
+             * could never read anything but a camera, and a file is what
+             * makes the whole path testable without hardware.
+             */
+            if (strncmp(source, "rtsp://", 7) == 0) {
+                argv[count++] = (char *)"-rtsp_transport";
+                argv[count++] = (char *)"tcp";
+            }
+            argv[count++] = (char *)"-i";
+            argv[count++] = (char *)source;
+        }
+        argv[count++] = (char *)"-vn";
+        argv[count++] = (char *)"-f";
+        argv[count++] = (char *)"s16le";
+        argv[count++] = (char *)"-ar";
+        argv[count++] = rate;
+        argv[count++] = (char *)"-ac";
+        argv[count++] = (char *)"1";
+        argv[count++] = (char *)"-";
+        argv[count] = NULL;
+        (void)execvp("ffmpeg", argv);
+        _exit(127);
+    }
+    (void)close(pipes[1]);
+    *out_fd = pipes[0];
+    return child;
+}
+
+/* -------------------------------- lifetime ------------------------------- */
+
+bool ksd_open(
+    ksd_listener **out, const char *source, const ksd_options *options)
+{
+    ksd_options defaults;
+    const char *env_argv[KSD_ARGV_MAX + 1];
+    const char *fallback_argv[2];
+    char env_storage[512];
+    char bundled[1024];
+    const char *const *chosen;
+    ksd_listener *listener;
+    int to_child[2];
+    int from_child[2];
+
+    if (out == NULL) {
+        return false;
+    }
+    *out = NULL;
+    if (source == NULL || source[0] == '\0') {
+        return false;
+    }
+    if (options == NULL) {
+        ksd_options_init(&defaults);
+        options = &defaults;
+    }
+    listener = calloc(1u, sizeof(*listener));
+    if (listener == NULL) {
+        return false;
+    }
+    listener->min_score = options->min_score;
+    listener->timeout_ms =
+        (options->timeout_seconds > 0 ? options->timeout_seconds : 5) * 1000;
+    listener->audio_fd = -1;
+    listener->to_child = -1;
+    listener->from_child = -1;
+
+    ksd_bundled_tool(KSD_CLASSIFIER_NAME, bundled, sizeof(bundled));
+    fallback_argv[0] = bundled;
+    fallback_argv[1] = NULL;
+    chosen = options->argv;
+    if (chosen == NULL &&
+        argv_from_env(KSD_CLASSIFIER_ENV, env_storage, sizeof(env_storage),
+                      env_argv, KSD_ARGV_MAX + 1u)) {
+        chosen = env_argv;
+    }
+    if (chosen == NULL) {
+        chosen = fallback_argv;
+    }
+    {
+        size_t words = 0u;
+
+        while (chosen[words] != NULL) {
+            words++;
+        }
+        if (words == 0u || words > KSD_ARGV_MAX) {
+            free(listener);
+            return false;
+        }
+    }
+    if (pipe(to_child) != 0) {
+        free(listener);
+        return false;
+    }
+    if (pipe(from_child) != 0) {
+        (void)close(to_child[0]);
+        (void)close(to_child[1]);
+        free(listener);
+        return false;
+    }
+    listener->classifier = fork();
+    if (listener->classifier < 0) {
+        (void)close(to_child[0]); (void)close(to_child[1]);
+        (void)close(from_child[0]); (void)close(from_child[1]);
+        free(listener);
+        return false;
+    }
+    if (listener->classifier == 0) {
+        char *child_argv[KSD_ARGV_MAX + 1];
+        size_t count = 0u;
+
+        (void)dup2(to_child[0], STDIN_FILENO);
+        (void)dup2(from_child[1], STDOUT_FILENO);
+        if (options->classifier_log_path != NULL) {
+            const int log = open(options->classifier_log_path,
+                                 O_WRONLY | O_CREAT | O_APPEND, 0600);
+
+            if (log >= 0) {
+                (void)dup2(log, STDERR_FILENO);
+                (void)close(log);
+            }
+        }
+        (void)close(to_child[0]); (void)close(to_child[1]);
+        (void)close(from_child[0]); (void)close(from_child[1]);
+        while (chosen[count] != NULL && count < KSD_ARGV_MAX) {
+            child_argv[count] = (char *)chosen[count];
+            count++;
+        }
+        child_argv[count] = NULL;
+        (void)execvp(child_argv[0], child_argv);
+        _exit(127);
+    }
+    (void)close(to_child[0]);
+    (void)close(from_child[1]);
+    listener->to_child = to_child[1];
+    listener->from_child = from_child[0];
+
+    listener->ffmpeg = spawn_ffmpeg(source, options->log_path,
+                                    &listener->audio_fd);
+    if (listener->ffmpeg < 0) {
+        ksd_close(listener);
+        return false;
+    }
+    /* A classifier that dies mid-write must not take this process with
+     * it; the failed write is the signal. */
+    (void)signal(SIGPIPE, SIG_IGN);
+    *out = listener;
+    return true;
+}
+
+void ksd_close(ksd_listener *listener)
+{
+    int status;
+
+    if (listener == NULL) {
+        return;
+    }
+    if (listener->audio_fd >= 0) { (void)close(listener->audio_fd); }
+    if (listener->to_child >= 0) { (void)close(listener->to_child); }
+    if (listener->from_child >= 0) { (void)close(listener->from_child); }
+    if (listener->ffmpeg > 0) {
+        (void)kill(listener->ffmpeg, SIGTERM);
+        (void)waitpid(listener->ffmpeg, &status, 0);
+    }
+    if (listener->classifier > 0) {
+        (void)kill(listener->classifier, SIGTERM);
+        (void)waitpid(listener->classifier, &status, 0);
+    }
+    free(listener);
+}
+
+/* --------------------------------- steps --------------------------------- */
+
+static bool read_exactly(int fd, uint8_t *bytes, size_t size, int timeout_ms)
+{
+    size_t offset = 0u;
+
+    while (offset < size) {
+        struct pollfd descriptor = {fd, POLLIN, 0};
+        const int ready = poll(&descriptor, 1u, timeout_ms);
+        ssize_t got;
+
+        if (ready <= 0) {
+            return false;
+        }
+        got = read(fd, bytes + offset, size - offset);
+        if (got > 0) {
+            offset += (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static int compare_events(const void *left, const void *right)
+{
+    const ksd_event *a = left;
+    const ksd_event *b = right;
+
+    if (a->score < b->score) { return 1; }
+    if (a->score > b->score) { return -1; }
+    return 0;
+}
+
+bool ksd_step(
+    ksd_listener *listener, ksd_event *events, size_t capacity,
+    size_t *count)
+{
+    uint8_t reply[KSD_REPLY_BYTES];
+    float rows[KSD_REPLY_ROWS][KSD_REPLY_COLUMNS];
+    ksd_event found[KSD_CLASS_COUNT];
+    size_t written = 0u;
+    size_t kept = 0u;
+
+    if (count != NULL) {
+        *count = 0u;
+    }
+    if (listener == NULL || listener->broken) {
+        return false;
+    }
+    /* Fill a whole window before asking: a partial one would make the
+     * pipe self-framing only by accident. */
+    {
+        uint8_t *raw = (uint8_t *)listener->window;
+        const size_t want = sizeof(listener->window);
+        struct pollfd descriptor = {listener->audio_fd, POLLIN, 0};
+
+        while (listener->filled < want) {
+            ssize_t got;
+
+            if (poll(&descriptor, 1u, 0) <= 0) {
+                return false;   /* not a second of audio yet */
+            }
+            got = read(listener->audio_fd, raw + listener->filled,
+                       want - listener->filled);
+            if (got > 0) {
+                listener->filled += (size_t)got;
+                continue;
+            }
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            return fail(listener, "the audio ended");
+        }
+        listener->filled = 0u;
+        {
+            size_t offset = 0u;
+
+            while (offset < want) {
+                const ssize_t put = write(listener->to_child, raw + offset,
+                                          want - offset);
+
+                if (put > 0) {
+                    offset += (size_t)put;
+                    continue;
+                }
+                if (put < 0 && errno == EINTR) {
+                    continue;
+                }
+                return fail(listener, "the classifier stopped reading");
+            }
+        }
+    }
+    if (!read_exactly(listener->from_child, reply, sizeof(reply),
+                      listener->timeout_ms)) {
+        return fail(listener, "the classifier did not answer in time");
+    }
+    (void)memcpy(rows, reply, sizeof(rows));
+
+    /* Peak of the window, for a meter.  Done here because the samples are
+     * already hot and every caller would otherwise walk them again. */
+    {
+        int32_t peak = 0;
+
+        for (size_t i = 0u; i < KSD_WINDOW; i++) {
+            int32_t magnitude = listener->window[i];
+
+            if (magnitude < 0) {
+                magnitude = -magnitude;
+            }
+            if (magnitude > peak) {
+                peak = magnitude;
+            }
+        }
+        listener->level = (float)peak / 32768.0f;
+    }
+
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
+        listener->scores[i] = 0.0f;
+    }
+    for (size_t i = 0u; i < KSD_REPLY_ROWS; i++) {
+        const int class_id = (int)rows[i][0];
+        const float score = rows[i][1];
+
+        if (score <= 0.0f || ksd_label(class_id) == NULL) {
+            continue;
+        }
+        if (score > listener->scores[class_id]) {
+            listener->scores[class_id] = score;
+        }
+    }
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
+        if (listener->scores[i] >= listener->min_score) {
+            found[kept].class_id = (int)i;
+            found[kept].score = listener->scores[i];
+            kept++;
+        }
+    }
+    qsort(found, kept, sizeof(found[0]), compare_events);
+    for (size_t i = 0u; i < kept && written < capacity && events != NULL;
+         i++) {
+        events[written++] = found[i];
+    }
+    listener->windows++;
+    if (count != NULL) {
+        *count = written;
+    }
+    return true;
+}
+
+const float *ksd_scores(const ksd_listener *listener)
+{
+    return listener == NULL ? NULL : listener->scores;
+}
+
+const int16_t *ksd_samples(const ksd_listener *listener)
+{
+    return listener == NULL ? NULL : listener->window;
+}
+
+float ksd_level(const ksd_listener *listener)
+{
+    return listener == NULL ? 0.0f : listener->level;
+}
+
+uint64_t ksd_windows(const ksd_listener *listener)
+{
+    return listener == NULL ? 0u : listener->windows;
+}

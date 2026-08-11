@@ -1,0 +1,295 @@
+/*
+ * The library, end to end, without a microphone.
+ *
+ * ffmpeg does not care whether its input is a capture device, an RTSP url
+ * or a file, which makes a wav on disk a complete stand-in for any of
+ * them: the same ffmpeg, the same pipe, the same windows, the same
+ * classifier subprocess.  So this exercises the whole path and needs
+ * nothing running and no model.
+ *
+ * With no arguments it uses the fake classifier.  Pointed at the real one
+ * it becomes the audition:
+ *
+ *   ./build/test-listen --audio speech.wav -- \
+ *       /path/to/venv/bin/python tools/kilix-listen-classify
+ */
+
+#include "kilix_sound_detect.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CHECK(condition)                                                      \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            (void)fprintf(stderr, "%s:%d: check failed: %s\n",                \
+                          __FILE__, __LINE__, #condition);                    \
+            return false;                                                     \
+        }                                                                     \
+    } while (false)
+
+#define WAV "build/test-listen.wav"
+
+static const char *const FAKE[] = {"python3", "tests/fake_classify.py", NULL};
+static const char *audio_path = WAV;
+static const char *const *classifier = FAKE;
+
+static void put32(FILE *file, uint32_t value)
+{
+    for (int i = 0; i < 4; i++) {
+        (void)fputc((int)((value >> (i * 8)) & 0xFFu), file);
+    }
+}
+
+static void put16(FILE *file, uint16_t value)
+{
+    (void)fputc((int)(value & 0xFFu), file);
+    (void)fputc((int)((value >> 8) & 0xFFu), file);
+}
+
+/* Four seconds of quiet noise at 16 kHz mono: enough windows to prove the
+ * pipe stays in step, and nothing a model would call anything. */
+static bool write_wav(const char *path)
+{
+    const uint32_t samples = (uint32_t)KSD_RATE * 4u;
+    const uint32_t bytes = samples * 2u;
+    FILE *file = fopen(path, "wb");
+    uint32_t state = 12345u;
+
+    if (file == NULL) {
+        return false;
+    }
+    (void)fputs("RIFF", file);
+    put32(file, 36u + bytes);
+    (void)fputs("WAVEfmt ", file);
+    put32(file, 16u);
+    put16(file, 1u);
+    put16(file, 1u);
+    put32(file, (uint32_t)KSD_RATE);
+    put32(file, (uint32_t)KSD_RATE * 2u);
+    put16(file, 2u);
+    put16(file, 16u);
+    (void)fputs("data", file);
+    put32(file, bytes);
+    for (uint32_t i = 0u; i < samples; i++) {
+        int16_t value;
+
+        state = state * 1103515245u + 12345u;
+        value = (int16_t)((int)((state >> 16) & 0x1FFu) - 256);
+        (void)fputc(value & 0xFF, file);
+        (void)fputc((value >> 8) & 0xFF, file);
+    }
+    return fclose(file) == 0;
+}
+
+typedef struct outcome {
+    size_t windows;
+    size_t events;
+    int best_class;
+    float best_score;
+    float peak_level;
+    bool saw_samples;
+} outcome;
+
+static bool listen_through(float min_score, outcome *out)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 30;
+
+    (void)memset(out, 0, sizeof(*out));
+    out->best_class = -1;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.min_score = min_score;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    if (!ksd_open(&listener, audio_path, &options)) {
+        return false;
+    }
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+
+        if (!ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+            if (ksd_error(listener) != NULL) {
+                break;   /* the file ran out, which is how this ends */
+            }
+            (void)nanosleep(&pause, NULL);
+            continue;
+        }
+        out->windows++;
+        out->events += count;
+        if (ksd_samples(listener) != NULL) {
+            out->saw_samples = true;
+        }
+        if (ksd_level(listener) > out->peak_level) {
+            out->peak_level = ksd_level(listener);
+        }
+        for (size_t i = 0u; i < count; i++) {
+            if (events[i].score > out->best_score) {
+                out->best_score = events[i].score;
+                out->best_class = events[i].class_id;
+            }
+        }
+        /* Strongest first, always: a caller taking events[0] must be
+         * taking the loudest thing in the window. */
+        for (size_t i = 1u; i < count; i++) {
+            if (events[i].score > events[i - 1u].score) {
+                ksd_close(listener);
+                return false;
+            }
+        }
+    }
+    ksd_close(listener);
+    return true;
+}
+
+static bool test_audio_becomes_events(void)
+{
+    outcome result;
+
+    CHECK(listen_through(0.25f, &result));
+    /* Four seconds is three or four whole windows; the last partial one
+     * is not a window and is not reported. */
+    CHECK(result.windows >= 3u);
+    CHECK(result.events >= result.windows);
+    CHECK(result.best_class >= 0);
+    CHECK(ksd_label(result.best_class) != NULL);
+    CHECK(result.saw_samples);
+    CHECK(result.peak_level > 0.0f && result.peak_level <= 1.0f);
+    (void)printf("   %zu windows, best %s %.2f, peak level %.3f\n",
+                 result.windows, ksd_label(result.best_class),
+                 (double)result.best_score, (double)result.peak_level);
+    return true;
+}
+
+/* The threshold belongs to this side, so raising it past what the
+ * classifier reports must silence it without breaking the stream. */
+static bool test_the_threshold_is_ours(void)
+{
+    outcome result;
+
+    CHECK(listen_through(0.99f, &result));
+    CHECK(result.windows >= 3u);
+    CHECK(result.events == 0u);
+    return true;
+}
+
+static bool test_the_allowlist_names_what_it_knows(void)
+{
+    CHECK(strcmp(ksd_label(KSD_SPEECH), "speech") == 0);
+    CHECK(strcmp(ksd_label(KSD_GUNSHOT), "gunshot") == 0);
+    CHECK(ksd_label(KSD_CLASS_COUNT) == NULL);
+    CHECK(ksd_label(-1) == NULL);
+    CHECK(ksd_class_from_name("knock") == KSD_KNOCK);
+    CHECK(ksd_class_from_name("Knock") < 0);
+    CHECK(ksd_class_from_name(NULL) < 0);
+    return true;
+}
+
+/* A tool this cannot run is a degradation, not a crash: whatever is using
+ * the library should carry on deaf. */
+static bool test_a_missing_classifier_is_survivable(void)
+{
+    static const char *const MISSING[] = {"kilix-no-such-classifier", NULL};
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    ksd_event events[4];
+    size_t count = 0u;
+    const time_t deadline = time(NULL) + 20;
+    bool reported = false;
+
+    ksd_options_init(&options);
+    options.argv = MISSING;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 2;
+    CHECK(ksd_open(&listener, audio_path, &options));
+    while (time(NULL) < deadline) {
+        if (!ksd_step(listener, events, 4u, &count) &&
+            ksd_error(listener) != NULL) {
+            reported = true;
+            break;
+        }
+    }
+    CHECK(reported);
+    CHECK(strstr(ksd_error(listener), "rtsp") == NULL);
+    ksd_close(listener);
+    return true;
+}
+
+static bool test_rejections(void)
+{
+    ksd_listener *listener = NULL;
+    ksd_options options;
+    static const char *const TOO_MANY[] = {
+        "a", "b", "c", "d", "e", "f", "g", "h",
+        "i", "j", "k", "l", "m", "n", "o", "p", NULL};
+    static const char *const NOTHING[] = {NULL};
+
+    ksd_options_init(&options);
+    CHECK(!ksd_open(NULL, audio_path, &options));
+    CHECK(!ksd_open(&listener, NULL, &options));
+    CHECK(!ksd_open(&listener, "", &options));
+    options.argv = TOO_MANY;
+    CHECK(!ksd_open(&listener, audio_path, &options));
+    options.argv = NOTHING;
+    CHECK(!ksd_open(&listener, audio_path, &options));
+    CHECK(!ksd_step(NULL, NULL, 0u, NULL));
+    CHECK(ksd_error(NULL) == NULL);
+    CHECK(ksd_scores(NULL) == NULL);
+    CHECK(ksd_samples(NULL) == NULL);
+    CHECK(ksd_level(NULL) == 0.0f);
+    CHECK(ksd_windows(NULL) == 0u);
+    ksd_close(NULL);
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    const struct {
+        const char *name;
+        bool (*function)(void);
+    } tests[] = {
+        {"audio becomes events", test_audio_becomes_events},
+        {"the threshold is ours", test_the_threshold_is_ours},
+        {"the allowlist names what it knows",
+         test_the_allowlist_names_what_it_knows},
+        {"a missing classifier is survivable",
+         test_a_missing_classifier_is_survivable},
+        {"rejections", test_rejections}
+    };
+    size_t passed = 0u;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
+            audio_path = argv[++i];
+        } else if (strcmp(argv[i], "--") == 0 && i + 1 < argc) {
+            classifier = (const char *const *)&argv[i + 1];
+            break;
+        } else {
+            (void)fprintf(stderr,
+                          "usage: test-listen [--audio FILE] "
+                          "[-- classifier argv...]\n");
+            return 2;
+        }
+    }
+    if (strcmp(audio_path, WAV) == 0 && !write_wav(WAV)) {
+        (void)fprintf(stderr, "cannot write %s\n", WAV);
+        return 1;
+    }
+    for (size_t index = 0u; index < sizeof(tests) / sizeof(tests[0]); ++index) {
+        const bool ok = tests[index].function();
+
+        (void)printf("%s %s\n", ok ? "ok" : "not ok", tests[index].name);
+        if (!ok) {
+            return 1;
+        }
+        ++passed;
+    }
+    (void)printf("%zu tests passed\n", passed);
+    return 0;
+}
