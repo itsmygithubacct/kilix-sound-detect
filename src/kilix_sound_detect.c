@@ -310,6 +310,11 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         argv[count++] = (char *)"1";
         argv[count++] = (char *)"-";
         argv[count] = NULL;
+        /* The parent ignores SIGPIPE for its own writes, and an ignored
+         * disposition would survive the exec.  The child gets the default
+         * it was written against, and the same one every time - not one
+         * disposition for the first listener and another for the rest. */
+        (void)signal(SIGPIPE, SIG_DFL);
         (void)execvp("ffmpeg", argv);
         /* Same reasoning as the classifier: the log is the only place
          * this can still be said. */
@@ -436,6 +441,8 @@ bool ksd_open(
             count++;
         }
         child_argv[count] = NULL;
+        /* Default SIGPIPE, same reasoning as the ffmpeg child. */
+        (void)signal(SIGPIPE, SIG_DFL);
         (void)execvp(child_argv[0], child_argv);
         /*
          * Exec failed, and this is the only moment anything knows why.
@@ -491,8 +498,16 @@ bool ksd_open(
         ksd_close(listener);
         return false;
     }
-    /* A classifier that dies mid-write must not take this process with
-     * it; the failed write is the signal. */
+    /*
+     * A classifier that dies mid-write must not take this process with
+     * it; the failed write is the signal.
+     *
+     * This is process-wide, on purpose, and part of the contract of
+     * opening a listener: a library that writes into pipes owned by
+     * children it cannot vouch for has no business leaving the default
+     * kill-on-EPIPE in force.  Children spawned here are put back to the
+     * default before their exec, so only this process is affected.
+     */
     (void)signal(SIGPIPE, SIG_IGN);
     *out = listener;
     return true;
