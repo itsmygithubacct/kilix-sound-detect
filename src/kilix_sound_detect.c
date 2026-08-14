@@ -214,13 +214,34 @@ static bool source_is_microphone(const char *source, const char **device)
     return false;
 }
 
+/*
+ * A pipe both ends of which close themselves across exec.
+ *
+ * Every fd here is plumbing between this process and one particular
+ * child; none of them belong in any *other* child.  Without this, each
+ * ffmpeg inherited the write end of its own classifier's stdin - so
+ * closing it here could never say end-of-file - and a long-lived host
+ * spawning subprocesses leaked every listener's pipes into all of them.
+ * The dup2 onto stdin/stdout in the child clears the flag on the copy,
+ * which is the one fd that is supposed to survive.
+ */
+static bool pipe_cloexec(int fds[2])
+{
+    if (pipe(fds) != 0) {
+        return false;
+    }
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return true;
+}
+
 static pid_t spawn_ffmpeg(const char *source, const char *log_path,
                           int *out_fd)
 {
     int pipes[2];
     pid_t child;
 
-    if (pipe(pipes) != 0) {
+    if (!pipe_cloexec(pipes)) {
         return -1;
     }
     child = fork();
@@ -364,28 +385,27 @@ bool ksd_open(
             return false;
         }
     }
-    if (pipe(to_child) != 0) {
+    if (!pipe_cloexec(to_child)) {
         free(listener);
         return false;
     }
-    if (pipe(from_child) != 0) {
+    if (!pipe_cloexec(from_child)) {
         (void)close(to_child[0]);
         (void)close(to_child[1]);
         free(listener);
         return false;
     }
     /*
-     * Close-on-exec, so a successful exec closes it and the parent reads
-     * end-of-file.  Anything that arrives instead is the errno that
-     * stopped it.
+     * The status pipe leans on close-on-exec twice over: a successful
+     * exec closes the write end and the parent reads end-of-file.
+     * Anything that arrives instead is the errno that stopped it.
      */
-    if (pipe(status) != 0) {
+    if (!pipe_cloexec(status)) {
         (void)close(to_child[0]); (void)close(to_child[1]);
         (void)close(from_child[0]); (void)close(from_child[1]);
         free(listener);
         return false;
     }
-    (void)fcntl(status[1], F_SETFD, FD_CLOEXEC);
     listener->classifier = fork();
     if (listener->classifier < 0) {
         (void)close(to_child[0]); (void)close(to_child[1]);
