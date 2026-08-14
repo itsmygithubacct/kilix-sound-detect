@@ -11,6 +11,7 @@
 #include "ksd_app.h"
 #include "ksd_ui.h"
 
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,14 +148,15 @@ static bool sweep(const char *source, float threshold, int seconds,
             break;
         }
         if (!ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
-            struct timespec pause = {0, 20 * 1000 * 1000};
+            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
 
             if (ksd_error(listener) != NULL) {
                 /* The file ran out, which is how a file ends. */
                 ended_cleanly = true;
                 break;
             }
-            (void)nanosleep(&pause, NULL);
+            /* Woken by audio rather than by a metronome. */
+            (void)poll(&waiting, 1u, 20);
             continue;
         }
         scores = ksd_scores(listener);

@@ -735,6 +735,11 @@ bool ksd_step(
     return true;
 }
 
+int ksd_fd(const ksd_listener *listener)
+{
+    return listener == NULL ? -1 : listener->audio_fd;
+}
+
 const float *ksd_scores(const ksd_listener *listener)
 {
     return listener == NULL ? NULL : listener->scores;

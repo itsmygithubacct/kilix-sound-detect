@@ -16,6 +16,7 @@
 
 #include "kilix_sound_detect.h"
 
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,16 +111,21 @@ static bool listen_through(float min_score, outcome *out)
     if (!ksd_open(&listener, audio_path, &options)) {
         return false;
     }
+    if (ksd_fd(listener) < 0) {
+        ksd_close(listener);
+        return false;
+    }
     while (time(NULL) < deadline) {
         ksd_event events[KSD_CLASS_COUNT];
         size_t count = 0u;
-        struct timespec pause = {0, 20 * 1000 * 1000};
 
         if (!ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
+
             if (ksd_error(listener) != NULL) {
                 break;   /* the file ran out, which is how this ends */
             }
-            (void)nanosleep(&pause, NULL);
+            (void)poll(&waiting, 1u, 20);
             continue;
         }
         out->windows++;
@@ -393,6 +399,7 @@ static bool test_rejections(void)
     CHECK(!ksd_open(&listener, audio_path, &options));
     CHECK(!ksd_step(NULL, NULL, 0u, NULL));
     CHECK(ksd_error(NULL) == NULL);
+    CHECK(ksd_fd(NULL) == -1);
     CHECK(ksd_scores(NULL) == NULL);
     CHECK(ksd_samples(NULL) == NULL);
     CHECK(ksd_level(NULL) == 0.0f);

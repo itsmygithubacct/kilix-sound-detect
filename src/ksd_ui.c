@@ -243,7 +243,6 @@ int ksd_ui_render(
     while (time(NULL) < deadline) {
         ksd_event heard[KSD_CLASS_COUNT];
         size_t count = 0u;
-        struct timespec pause = {0, 20 * 1000 * 1000};
 
         if (ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
             const float *scores = ksd_scores(listener);
@@ -275,7 +274,11 @@ int ksd_ui_render(
         if (ksd_error(listener) != NULL) {
             break;
         }
-        (void)nanosleep(&pause, NULL);
+        {
+            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
+
+            (void)poll(&waiting, 1u, 20);
+        }
     }
     if (!sr_canvas_init(&frame, width, height)) {
         return 1;

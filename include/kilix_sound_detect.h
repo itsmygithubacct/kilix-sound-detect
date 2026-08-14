@@ -183,6 +183,16 @@ bool ksd_step(
     size_t *count);
 
 /*
+ * The descriptor to wait on instead of calling ksd_step on a timer.
+ *
+ * It is the audio pipe: readable means a step is worth taking, which
+ * lets a caller with its own poll loop fold a listener in beside
+ * everything else it watches rather than stepping speculatively.
+ * Borrowed - never close it - and -1 without a listener.
+ */
+int ksd_fd(const ksd_listener *listener);
+
+/*
  * Everything the last window scored, thresholded or not: KSD_CLASS_COUNT
  * floats, borrowed until the next step.
  *
