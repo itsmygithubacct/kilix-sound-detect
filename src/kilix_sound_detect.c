@@ -491,6 +491,15 @@ bool ksd_open(
     }
     listener->to_child = to_child[1];
     listener->from_child = from_child[0];
+    /*
+     * The write end must not block.  The mid-window wait in ksd_step is
+     * bounded by polling after a short write - a promise that is only
+     * kept if write() can actually return short.  On a blocking pipe the
+     * same situation is an indefinite sleep inside write(), which is the
+     * wedge all of this exists to prevent.
+     */
+    (void)fcntl(listener->to_child, F_SETFL,
+                fcntl(listener->to_child, F_GETFL) | O_NONBLOCK);
 
     listener->ffmpeg = spawn_ffmpeg(source, options->log_path,
                                     &listener->audio_fd);

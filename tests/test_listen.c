@@ -333,6 +333,77 @@ static bool test_a_backlogged_classifier_costs_windows_not_time(void)
     return true;
 }
 
+/*
+ * A classifier that stops reading mid-window is a timeout, not a hang.
+ *
+ * The drop guard only helps before a window is started: once part of one
+ * is in the pipe, the rest has to follow or the framing is gone, so the
+ * caller waits - and that wait is promised to be bounded by the same
+ * timeout the reply gets.  The fake answers twice up front and sips just
+ * enough of what follows that a third window half-fits: the caller is
+ * left mid-window against a sleeping reader, which must cost the timeout
+ * once, not forever.
+ */
+static bool test_a_classifier_that_stops_mid_window_is_bounded(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 25;
+    uint64_t classified = 0u;
+    double longest = 0.0;
+    bool opened;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.min_score = 0.25f;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 1;
+    CHECK(setenv("FAKE_EAGER", "2", 1) == 0);
+    CHECK(setenv("FAKE_SIP", "12000", 1) == 0);
+    opened = ksd_open(&listener, audio_path, &options);
+    (void)unsetenv("FAKE_EAGER");
+    (void)unsetenv("FAKE_SIP");
+    CHECK(opened);
+    (void)alarm(60);   /* an unbounded write is a loud death, not a hang */
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec begin;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        double took;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        if (ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+            classified++;
+        }
+        took = seconds_since(&begin);
+        if (took > longest) {
+            longest = took;
+        }
+        if (ksd_error(listener) != NULL) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    /* The two banked answers land... */
+    CHECK(classified == 2u);
+    CHECK(ksd_windows(listener) == 2u);
+    /* ...and the half-taken window costs the timeout, once. */
+    CHECK(ksd_error(listener) != NULL);
+    CHECK(strstr(ksd_error(listener), "stopped reading") != NULL);
+    CHECK(longest >= 0.9);
+    CHECK(longest < 4.0);
+    {
+        struct timespec begin;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        ksd_close(listener);
+        CHECK(seconds_since(&begin) < 6.0);
+    }
+    (void)alarm(0);
+    return true;
+}
+
 /* A tool this cannot run is a degradation, not a crash: whatever is using
  * the library should carry on deaf. */
 static bool test_a_missing_classifier_is_survivable(void)
@@ -422,6 +493,8 @@ int main(int argc, char **argv)
          test_a_silent_classifier_fails_within_its_timeout},
         {"a backlogged classifier costs windows, not time",
          test_a_backlogged_classifier_costs_windows_not_time},
+        {"a classifier that stops mid-window is bounded",
+         test_a_classifier_that_stops_mid_window_is_bounded},
         {"a missing classifier is survivable",
          test_a_missing_classifier_is_survivable},
         {"rejections", test_rejections}
