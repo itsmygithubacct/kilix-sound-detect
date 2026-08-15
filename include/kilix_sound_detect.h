@@ -184,6 +184,23 @@ bool ksd_open(
     ksd_listener **listener, const char *source, const ksd_options *options);
 void ksd_close(ksd_listener *listener);
 
+/*
+ * Point an open listener at the next source, keeping the classifier.
+ *
+ * Starting a classifier means starting an interpreter and loading a
+ * model, and a batch job that pays that per clip spends most of its
+ * time paying it.  The window protocol carries nothing from one window
+ * to the next, so the same classifier can hear any number of sources in
+ * turn: only the audio leg is torn down and respawned, and the
+ * counters, scores and error start over.
+ *
+ * Refused - false - when the classifier itself has failed (its error is
+ * the one ksd_error was reporting) or a no-wait window is still in
+ * flight.  A listener whose audio merely ended is exactly what this is
+ * for.  On refusal the listener is unchanged; close it as usual.
+ */
+bool ksd_reopen(ksd_listener *listener, const char *source);
+
 /* The last failure as a short phrase, or NULL.  Never contains a URL. */
 const char *ksd_error(const ksd_listener *listener);
 

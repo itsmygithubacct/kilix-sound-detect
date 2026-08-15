@@ -44,7 +44,15 @@ struct ksd_listener {
     float min_score;
     int timeout_ms;
     bool broken;
+    /* Broken by the classifier rather than by the audio ending: a
+     * listener like this cannot be pointed at another source, because
+     * the pipe's framing can no longer be vouched for. */
+    bool wedged;
     bool nonblocking;
+    /* Where ffmpeg's stderr goes, kept so ksd_reopen can spawn the next
+     * ffmpeg the way the first one was spawned. */
+    char log_path[1024];
+    bool has_log;
     /* In the no-wait mode a window can be part-way down the pipe or a
      * reply part-way back when ksd_step returns; this is where either
      * one stands, and the deadline by which it must finish. */
@@ -97,6 +105,16 @@ static bool fail(ksd_listener *listener, const char *reason)
         listener->broken = true;
     }
     return false;
+}
+
+/* The classifier itself is the problem: the error, plus the mark that
+ * rules out pointing this listener at anything else. */
+static bool fail_wedged(ksd_listener *listener, const char *reason)
+{
+    if (listener != NULL) {
+        listener->wedged = true;
+    }
+    return fail(listener, reason);
 }
 
 const char *ksd_error(const ksd_listener *listener)
@@ -512,7 +530,14 @@ bool ksd_open(
     (void)fcntl(listener->to_child, F_SETFL,
                 fcntl(listener->to_child, F_GETFL) | O_NONBLOCK);
 
-    listener->ffmpeg = spawn_ffmpeg(source, options->log_path,
+    if (options->log_path != NULL) {
+        (void)snprintf(listener->log_path, sizeof(listener->log_path), "%s",
+                       options->log_path);
+        listener->has_log = true;
+    }
+    listener->ffmpeg = spawn_ffmpeg(source,
+                                    listener->has_log ? listener->log_path
+                                                      : NULL,
                                     &listener->audio_fd);
     if (listener->ffmpeg < 0) {
         ksd_close(listener);
@@ -574,6 +599,40 @@ void ksd_close(ksd_listener *listener)
     reap(listener->ffmpeg);
     reap(listener->classifier);
     free(listener);
+}
+
+bool ksd_reopen(ksd_listener *listener, const char *source)
+{
+    if (listener == NULL || source == NULL || source[0] == '\0') {
+        return false;
+    }
+    /* A wedged classifier stays wedged, and a window still on its way
+     * down the pipe cannot be abandoned without breaking the framing
+     * for whatever came next.  Both refuse rather than pretend. */
+    if (listener->wedged || listener->writing || listener->awaiting) {
+        return false;
+    }
+    if (listener->audio_fd >= 0) {
+        (void)close(listener->audio_fd);
+        listener->audio_fd = -1;
+    }
+    reap(listener->ffmpeg);
+    (void)memset(listener->window, 0, sizeof(listener->window));
+    (void)memset(listener->scores, 0, sizeof(listener->scores));
+    listener->filled = 0u;
+    listener->level = 0.0f;
+    listener->windows = 0u;
+    listener->dropped = 0u;
+    listener->error[0] = '\0';
+    listener->broken = false;
+    listener->ffmpeg = spawn_ffmpeg(source,
+                                    listener->has_log ? listener->log_path
+                                                      : NULL,
+                                    &listener->audio_fd);
+    if (listener->ffmpeg < 0) {
+        return fail(listener, "the audio cannot be opened");
+    }
+    return true;
 }
 
 /* --------------------------------- steps --------------------------------- */
@@ -717,7 +776,7 @@ static bool push(ksd_listener *listener)
             now_ms() < listener->deadline_ms) {
             return false;
         }
-        return fail(listener, "the classifier stopped reading");
+        return fail_wedged(listener, "the classifier stopped reading");
     }
     listener->writing = false;
     listener->awaiting = true;
@@ -741,7 +800,7 @@ static bool collect(ksd_listener *listener, ksd_event *events,
             if (now_ms() < listener->deadline_ms) {
                 return false;   /* not answered yet, and not late yet */
             }
-            return fail(listener, "the classifier did not answer in time");
+            return fail_wedged(listener, "the classifier did not answer in time");
         }
         got = read(listener->from_child,
                    listener->reply + listener->reply_filled,
@@ -753,7 +812,7 @@ static bool collect(ksd_listener *listener, ksd_event *events,
         if (got < 0 && errno == EINTR) {
             continue;
         }
-        return fail(listener, "the classifier did not answer in time");
+        return fail_wedged(listener, "the classifier did not answer in time");
     }
     listener->awaiting = false;
     return deliver(listener, listener->reply, events, capacity, count);
@@ -857,13 +916,13 @@ bool ksd_step(
                         continue;
                     }
                 }
-                return fail(listener, "the classifier stopped reading");
+                return fail_wedged(listener, "the classifier stopped reading");
             }
         }
     }
     if (!read_exactly(listener->from_child, reply, sizeof(reply),
                       listener->timeout_ms)) {
-        return fail(listener, "the classifier did not answer in time");
+        return fail_wedged(listener, "the classifier did not answer in time");
     }
     return deliver(listener, reply, events, capacity, count);
 }

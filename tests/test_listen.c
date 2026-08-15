@@ -228,6 +228,63 @@ static bool test_the_allowlist_names_what_it_knows(void)
     return true;
 }
 
+/*
+ * One classifier, many sources.
+ *
+ * Starting a classifier means loading a model, and a batch job over four
+ * hundred clips should not pay that four hundred times.  The window
+ * protocol carries nothing between windows, so reopening replaces only
+ * the audio leg: after a source ends, the same listener must hear the
+ * next one from a clean slate - fresh counters, no error, same answers.
+ */
+static bool test_a_listener_can_be_pointed_at_the_next_file(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.min_score = 0.25f;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    CHECK(ksd_open(&listener, audio_path, &options));
+    for (int pass = 0; pass < 2; pass++) {
+        const time_t deadline = time(NULL) + 30;
+        uint64_t classified = 0u;
+
+        while (time(NULL) < deadline) {
+            ksd_event events[KSD_CLASS_COUNT];
+            size_t count = 0u;
+
+            if (ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+                classified++;
+                continue;
+            }
+            if (ksd_error(listener) != NULL) {
+                break;
+            }
+            {
+                struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
+
+                (void)poll(&waiting, 1u, 20);
+            }
+        }
+        CHECK(classified >= 3u);
+        CHECK(ksd_windows(listener) == classified);
+        CHECK(ksd_error(listener) != NULL);
+        CHECK(strstr(ksd_error(listener), "audio ended") != NULL);
+        if (pass == 0) {
+            CHECK(ksd_reopen(listener, audio_path));
+            CHECK(ksd_error(listener) == NULL);
+            CHECK(ksd_windows(listener) == 0u);
+        }
+    }
+    CHECK(!ksd_reopen(NULL, audio_path));
+    CHECK(!ksd_reopen(listener, NULL));
+    CHECK(!ksd_reopen(listener, ""));
+    ksd_close(listener);
+    return true;
+}
+
 static double seconds_since(const struct timespec *start)
 {
     struct timespec now;
@@ -286,6 +343,8 @@ static bool test_a_silent_classifier_fails_within_its_timeout(void)
     CHECK(longest >= 0.9);
     CHECK(longest < 4.0);
     CHECK(ksd_windows(listener) == 0u);
+    /* A wedged classifier is not worth pointing at anything else. */
+    CHECK(!ksd_reopen(listener, audio_path));
     {
         struct timespec begin;
 
@@ -584,6 +643,8 @@ int main(int argc, char **argv)
          test_the_no_wait_mode_hears_the_same},
         {"the allowlist names what it knows",
          test_the_allowlist_names_what_it_knows},
+        {"a listener can be pointed at the next file",
+         test_a_listener_can_be_pointed_at_the_next_file},
         {"a silent classifier fails within its timeout",
          test_a_silent_classifier_fails_within_its_timeout},
         {"a backlogged classifier costs windows, not time",
