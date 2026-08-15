@@ -44,6 +44,16 @@ struct ksd_listener {
     float min_score;
     int timeout_ms;
     bool broken;
+    bool nonblocking;
+    /* In the no-wait mode a window can be part-way down the pipe or a
+     * reply part-way back when ksd_step returns; this is where either
+     * one stands, and the deadline by which it must finish. */
+    bool writing;
+    bool awaiting;
+    size_t write_offset;
+    size_t reply_filled;
+    int64_t deadline_ms;
+    uint8_t reply[KSD_REPLY_BYTES];
     int16_t window[KSD_WINDOW];
     size_t filled;
     float scores[KSD_CLASS_COUNT];
@@ -361,6 +371,7 @@ bool ksd_open(
         return false;
     }
     listener->min_score = options->min_score;
+    listener->nonblocking = options->nonblocking;
     listener->timeout_ms =
         (options->timeout_seconds > 0 ? options->timeout_seconds : 5) * 1000;
     listener->audio_fd = -1;
@@ -602,99 +613,30 @@ static int compare_events(const void *left, const void *right)
     return 0;
 }
 
-bool ksd_step(
-    ksd_listener *listener, ksd_event *events, size_t capacity,
-    size_t *count)
+static int64_t now_ms(void)
 {
-    uint8_t reply[KSD_REPLY_BYTES];
+    struct timespec now;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/*
+ * A classified window becomes the caller's events.
+ *
+ * The samples in listener->window are the ones this reply describes -
+ * both step modes guarantee that - so the peak is taken here, where they
+ * are already hot, rather than every caller walking them again.
+ */
+static bool deliver(ksd_listener *listener, const uint8_t *reply,
+                    ksd_event *events, size_t capacity, size_t *count)
+{
     float rows[KSD_REPLY_ROWS][KSD_REPLY_COLUMNS];
     ksd_event found[KSD_CLASS_COUNT];
     size_t written = 0u;
     size_t kept = 0u;
 
-    if (count != NULL) {
-        *count = 0u;
-    }
-    if (listener == NULL || listener->broken) {
-        return false;
-    }
-    /* Fill a whole window before asking: a partial one would make the
-     * pipe self-framing only by accident. */
-    {
-        uint8_t *raw = (uint8_t *)listener->window;
-        const size_t want = sizeof(listener->window);
-        struct pollfd descriptor = {listener->audio_fd, POLLIN, 0};
-
-        while (listener->filled < want) {
-            ssize_t got;
-
-            if (poll(&descriptor, 1u, 0) <= 0) {
-                return false;   /* not a second of audio yet */
-            }
-            got = read(listener->audio_fd, raw + listener->filled,
-                       want - listener->filled);
-            if (got > 0) {
-                listener->filled += (size_t)got;
-                continue;
-            }
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            return fail(listener, "the audio ended");
-        }
-        listener->filled = 0u;
-        {
-            struct pollfd writable = {listener->to_child, POLLOUT, 0};
-            size_t offset = 0u;
-
-            /*
-             * A classifier that is behind gets its window dropped rather
-             * than the caller blocked.
-             *
-             * This is a real-time signal: the newest second is what
-             * matters and a stale one is not worth stalling a live view
-             * for.  Blocking here is not hypothetical - three of these
-             * beside an object detector on a laptop is enough, and it
-             * wedged a three-camera view solid until this was bounded.
-             */
-            if (poll(&writable, 1u, 0) <= 0) {
-                listener->dropped++;
-                return false;
-            }
-            while (offset < want) {
-                const ssize_t put = write(listener->to_child, raw + offset,
-                                          want - offset);
-
-                if (put > 0) {
-                    offset += (size_t)put;
-                    continue;
-                }
-                if (put < 0 && errno == EINTR) {
-                    continue;
-                }
-                if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    struct pollfd more = {listener->to_child, POLLOUT, 0};
-
-                    /* Mid-window there is nowhere to put the rest, so
-                     * this one waits - bounded by the same timeout the
-                     * reply gets, because half a window in the pipe is
-                     * not something to abandon. */
-                    if (poll(&more, 1u, listener->timeout_ms) > 0) {
-                        continue;
-                    }
-                }
-                return fail(listener, "the classifier stopped reading");
-            }
-        }
-    }
-    if (!read_exactly(listener->from_child, reply, sizeof(reply),
-                      listener->timeout_ms)) {
-        return fail(listener, "the classifier did not answer in time");
-    }
     (void)memcpy(rows, reply, sizeof(rows));
-
-    /* Peak of the window, for a meter.  Done here because the samples are
-     * already hot and every caller would otherwise walk them again. */
     {
         int32_t peak = 0;
 
@@ -744,9 +686,196 @@ bool ksd_step(
     return true;
 }
 
+/*
+ * Move the rest of the current window into the pipe without waiting.
+ *
+ * True when the whole window is sent and the reply clock has started;
+ * false while some of it still does not fit - the rest goes on a later
+ * step - or on failure, which leaves the listener broken.  The deadline
+ * is pushed along by progress: only a pipe that takes nothing for a
+ * whole timeout is a classifier that stopped reading.
+ */
+static bool push(ksd_listener *listener)
+{
+    const uint8_t *raw = (const uint8_t *)listener->window;
+    const size_t want = sizeof(listener->window);
+
+    while (listener->write_offset < want) {
+        const ssize_t put = write(listener->to_child,
+                                  raw + listener->write_offset,
+                                  want - listener->write_offset);
+
+        if (put > 0) {
+            listener->write_offset += (size_t)put;
+            listener->deadline_ms = now_ms() + listener->timeout_ms;
+            continue;
+        }
+        if (put < 0 && errno == EINTR) {
+            continue;
+        }
+        if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            now_ms() < listener->deadline_ms) {
+            return false;
+        }
+        return fail(listener, "the classifier stopped reading");
+    }
+    listener->writing = false;
+    listener->awaiting = true;
+    listener->reply_filled = 0u;
+    listener->deadline_ms = now_ms() + listener->timeout_ms;
+    return true;
+}
+
+/* Gather however much of the reply has arrived, without waiting, and
+ * deliver the window on the step that completes it. */
+static bool collect(ksd_listener *listener, ksd_event *events,
+                    size_t capacity, size_t *count)
+{
+    const size_t want = sizeof(listener->reply);
+
+    while (listener->reply_filled < want) {
+        struct pollfd descriptor = {listener->from_child, POLLIN, 0};
+        ssize_t got;
+
+        if (poll(&descriptor, 1u, 0) <= 0) {
+            if (now_ms() < listener->deadline_ms) {
+                return false;   /* not answered yet, and not late yet */
+            }
+            return fail(listener, "the classifier did not answer in time");
+        }
+        got = read(listener->from_child,
+                   listener->reply + listener->reply_filled,
+                   want - listener->reply_filled);
+        if (got > 0) {
+            listener->reply_filled += (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        return fail(listener, "the classifier did not answer in time");
+    }
+    listener->awaiting = false;
+    return deliver(listener, listener->reply, events, capacity, count);
+}
+
+bool ksd_step(
+    ksd_listener *listener, ksd_event *events, size_t capacity,
+    size_t *count)
+{
+    uint8_t reply[KSD_REPLY_BYTES];
+
+    if (count != NULL) {
+        *count = 0u;
+    }
+    if (listener == NULL || listener->broken) {
+        return false;
+    }
+    /* Finish what an earlier no-wait step left in flight before taking
+     * any more audio: the window being sent or answered is the one the
+     * samples and scores must keep describing. */
+    if (listener->writing) {
+        if (!push(listener)) {
+            return false;
+        }
+        return collect(listener, events, capacity, count);
+    }
+    if (listener->awaiting) {
+        return collect(listener, events, capacity, count);
+    }
+    /* Fill a whole window before asking: a partial one would make the
+     * pipe self-framing only by accident. */
+    {
+        uint8_t *raw = (uint8_t *)listener->window;
+        const size_t want = sizeof(listener->window);
+        struct pollfd descriptor = {listener->audio_fd, POLLIN, 0};
+
+        while (listener->filled < want) {
+            ssize_t got;
+
+            if (poll(&descriptor, 1u, 0) <= 0) {
+                return false;   /* not a second of audio yet */
+            }
+            got = read(listener->audio_fd, raw + listener->filled,
+                       want - listener->filled);
+            if (got > 0) {
+                listener->filled += (size_t)got;
+                continue;
+            }
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            return fail(listener, "the audio ended");
+        }
+        listener->filled = 0u;
+        {
+            struct pollfd writable = {listener->to_child, POLLOUT, 0};
+            size_t offset = 0u;
+
+            /*
+             * A classifier that is behind gets its window dropped rather
+             * than the caller blocked.
+             *
+             * This is a real-time signal: the newest second is what
+             * matters and a stale one is not worth stalling a live view
+             * for.  Blocking here is not hypothetical - three of these
+             * beside an object detector on a laptop is enough, and it
+             * wedged a three-camera view solid until this was bounded.
+             */
+            if (poll(&writable, 1u, 0) <= 0) {
+                listener->dropped++;
+                return false;
+            }
+            if (listener->nonblocking) {
+                listener->writing = true;
+                listener->write_offset = 0u;
+                listener->deadline_ms = now_ms() + listener->timeout_ms;
+                if (!push(listener)) {
+                    return false;
+                }
+                return collect(listener, events, capacity, count);
+            }
+            while (offset < want) {
+                const ssize_t put = write(listener->to_child, raw + offset,
+                                          want - offset);
+
+                if (put > 0) {
+                    offset += (size_t)put;
+                    continue;
+                }
+                if (put < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    struct pollfd more = {listener->to_child, POLLOUT, 0};
+
+                    /* Mid-window there is nowhere to put the rest, so
+                     * this one waits - bounded by the same timeout the
+                     * reply gets, because half a window in the pipe is
+                     * not something to abandon. */
+                    if (poll(&more, 1u, listener->timeout_ms) > 0) {
+                        continue;
+                    }
+                }
+                return fail(listener, "the classifier stopped reading");
+            }
+        }
+    }
+    if (!read_exactly(listener->from_child, reply, sizeof(reply),
+                      listener->timeout_ms)) {
+        return fail(listener, "the classifier did not answer in time");
+    }
+    return deliver(listener, reply, events, capacity, count);
+}
+
 int ksd_fd(const ksd_listener *listener)
 {
     return listener == NULL ? -1 : listener->audio_fd;
+}
+
+int ksd_reply_fd(const ksd_listener *listener)
+{
+    return listener == NULL ? -1 : listener->from_child;
 }
 
 const float *ksd_scores(const ksd_listener *listener)

@@ -95,7 +95,7 @@ typedef struct outcome {
     bool saw_samples;
 } outcome;
 
-static bool listen_through(float min_score, outcome *out)
+static bool listen_through(float min_score, bool no_wait, outcome *out)
 {
     ksd_options options;
     ksd_listener *listener = NULL;
@@ -108,10 +108,11 @@ static bool listen_through(float min_score, outcome *out)
     options.argv = classifier;
     options.min_score = min_score;
     options.log_path = "build/test-listen-ffmpeg.log";
+    options.nonblocking = no_wait;
     if (!ksd_open(&listener, audio_path, &options)) {
         return false;
     }
-    if (ksd_fd(listener) < 0) {
+    if (ksd_fd(listener) < 0 || ksd_reply_fd(listener) < 0) {
         ksd_close(listener);
         return false;
     }
@@ -120,12 +121,17 @@ static bool listen_through(float min_score, outcome *out)
         size_t count = 0u;
 
         if (!ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
-            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
+            /* Waiting the way a real caller would: on the audio pipe,
+             * and in the no-wait mode on the reply pipe too. */
+            struct pollfd waiting[2] = {
+                {ksd_fd(listener), POLLIN, 0},
+                {ksd_reply_fd(listener), POLLIN, 0}
+            };
 
             if (ksd_error(listener) != NULL) {
                 break;   /* the file ran out, which is how this ends */
             }
-            (void)poll(&waiting, 1u, 20);
+            (void)poll(waiting, no_wait ? 2u : 1u, 20);
             continue;
         }
         out->windows++;
@@ -159,7 +165,7 @@ static bool test_audio_becomes_events(void)
 {
     outcome result;
 
-    CHECK(listen_through(0.25f, &result));
+    CHECK(listen_through(0.25f, false, &result));
     /* Four seconds is three or four whole windows; the last partial one
      * is not a window and is not reported. */
     CHECK(result.windows >= 3u);
@@ -180,9 +186,33 @@ static bool test_the_threshold_is_ours(void)
 {
     outcome result;
 
-    CHECK(listen_through(0.99f, &result));
+    CHECK(listen_through(0.99f, false, &result));
     CHECK(result.windows >= 3u);
     CHECK(result.events == 0u);
+    return true;
+}
+
+/*
+ * The no-wait mode is the same listener with the waiting taken out.
+ *
+ * Same audio, same fake, both modes: every number that comes out - how
+ * many windows, what was heard, how loud - must agree exactly, because
+ * the mode moves the reply to a later step and changes nothing else.
+ */
+static bool test_the_no_wait_mode_hears_the_same(void)
+{
+    outcome patient;
+    outcome hurried;
+
+    CHECK(listen_through(0.25f, false, &patient));
+    CHECK(listen_through(0.25f, true, &hurried));
+    CHECK(hurried.windows == patient.windows);
+    CHECK(hurried.events == patient.events);
+    CHECK(hurried.best_class == patient.best_class);
+    CHECK(hurried.best_score == patient.best_score);
+    CHECK(hurried.peak_level == patient.peak_level);
+    CHECK(hurried.saw_samples == patient.saw_samples);
+    CHECK(patient.windows >= 3u);
     return true;
 }
 
@@ -404,6 +434,68 @@ static bool test_a_classifier_that_stops_mid_window_is_bounded(void)
     return true;
 }
 
+/*
+ * In the no-wait mode a wedged classifier costs nobody any time at all.
+ *
+ * The blocking mode pays the timeout once, sitting still; this mode may
+ * not sit at all.  Every step must come straight back, and the timeout
+ * shows up only as a verdict - reached on whichever step first finds the
+ * deadline behind it.
+ */
+static bool test_a_no_wait_step_never_blocks_on_a_wedged_classifier(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 20;
+    double longest = 0.0;
+    bool opened;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 1;
+    options.nonblocking = true;
+    CHECK(setenv("FAKE_STALL", "1", 1) == 0);
+    opened = ksd_open(&listener, audio_path, &options);
+    (void)unsetenv("FAKE_STALL");
+    CHECK(opened);
+    (void)alarm(60);
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec begin;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        double took;
+        bool stepped;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        stepped = ksd_step(listener, events, KSD_CLASS_COUNT, &count);
+        took = seconds_since(&begin);
+        if (took > longest) {
+            longest = took;
+        }
+        CHECK(!stepped);   /* nothing is ever classified */
+        if (ksd_error(listener) != NULL) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    CHECK(ksd_error(listener) != NULL);
+    CHECK(strstr(ksd_error(listener), "did not answer") != NULL);
+    /* The whole point: not one step waited for it. */
+    CHECK(longest < 0.25);
+    CHECK(ksd_windows(listener) == 0u);
+    {
+        struct timespec begin;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        ksd_close(listener);
+        CHECK(seconds_since(&begin) < 6.0);
+    }
+    (void)alarm(0);
+    return true;
+}
+
 /* A tool this cannot run is a degradation, not a crash: whatever is using
  * the library should carry on deaf. */
 static bool test_a_missing_classifier_is_survivable(void)
@@ -471,6 +563,7 @@ static bool test_rejections(void)
     CHECK(!ksd_step(NULL, NULL, 0u, NULL));
     CHECK(ksd_error(NULL) == NULL);
     CHECK(ksd_fd(NULL) == -1);
+    CHECK(ksd_reply_fd(NULL) == -1);
     CHECK(ksd_scores(NULL) == NULL);
     CHECK(ksd_samples(NULL) == NULL);
     CHECK(ksd_level(NULL) == 0.0f);
@@ -487,6 +580,8 @@ int main(int argc, char **argv)
     } tests[] = {
         {"audio becomes events", test_audio_becomes_events},
         {"the threshold is ours", test_the_threshold_is_ours},
+        {"the no-wait mode hears the same",
+         test_the_no_wait_mode_hears_the_same},
         {"the allowlist names what it knows",
          test_the_allowlist_names_what_it_knows},
         {"a silent classifier fails within its timeout",
@@ -495,6 +590,8 @@ int main(int argc, char **argv)
          test_a_backlogged_classifier_costs_windows_not_time},
         {"a classifier that stops mid-window is bounded",
          test_a_classifier_that_stops_mid_window_is_bounded},
+        {"a no-wait step never blocks on a wedged classifier",
+         test_a_no_wait_step_never_blocks_on_a_wedged_classifier},
         {"a missing classifier is survivable",
          test_a_missing_classifier_is_survivable},
         {"rejections", test_rejections}
