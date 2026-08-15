@@ -232,7 +232,7 @@ int ksd_ui_render(
     size_t log_count = 0u;
     const time_t started = time(NULL);
     const time_t deadline = started + (seconds > 0 ? seconds : 20);
-    FILE *file;
+    bool written;
 
     if (listener == NULL || path == NULL) {
         return 1;
@@ -285,21 +285,12 @@ int ksd_ui_render(
     }
     compose(&frame, listener, title, threshold, peaks, log, log_count,
             started);
-    file = fopen(path, "wb");
-    if (file == NULL) {
-        sr_canvas_free(&frame);
-        return 1;
-    }
-    (void)fprintf(file, "P6\n%d %d\n255\n", width, height);
-    for (int i = 0; i < width * height; i++) {
-        const uint32_t pixel = frame.px[i];
-
-        (void)fputc((int)((pixel >> 16) & 0xFFu), file);
-        (void)fputc((int)((pixel >> 8) & 0xFFu), file);
-        (void)fputc((int)(pixel & 0xFFu), file);
-    }
+    /* The raster library's own writer: same P6 bytes an inline loop
+     * produced here before, minus a second implementation of them, and
+     * it notices a failed write rather than only a failed close. */
+    written = sr_write_ppm(&frame, path);
     sr_canvas_free(&frame);
-    return fclose(file) == 0 ? 0 : 1;
+    return written ? 0 : 1;
 }
 
 int ksd_ui_run(ksd_listener *listener, const char *title, float threshold)
