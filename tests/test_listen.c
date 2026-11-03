@@ -616,7 +616,7 @@ static bool test_threshold_policy(void)
     CHECK(values[KSD_SPEECH] == 0.3f && values[KSD_DOG] == 0.9f);
     CHECK(values[KSD_KNOCK] == 0.5f);
     CHECK(setenv("KILIX_SOUND_THRESHOLDS", path, 1) == 0);
-    CHECK(listen_through(0.5f, &result));
+    CHECK(listen_through(0.5f, false, &result));
     CHECK(result.windows == 4u && result.events == 4u);
     CHECK(result.best_class == KSD_SPEECH);
     CHECK(unsetenv("KILIX_SOUND_THRESHOLDS") == 0);

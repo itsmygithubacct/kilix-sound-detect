@@ -44,6 +44,25 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("over 0.90", stream.getvalue())
         self.assertIn("over 0.30", stream.getvalue())
 
+    def test_strict_pipe_distinguishes_truncation_and_rejects_model_abbreviation(self):
+        from unittest.mock import patch
+        classifier = runpy.run_path(str(ROOT / "tools/kilix-listen-classify"))
+        main = classifier['main']
+        class Binary:
+            def __init__(self, data=b''):
+                self.buffer = io.BytesIO(data)
+        with patch.dict(main.__globals__, load=lambda *args: (object(), {}),
+                        model_labels=lambda *args: [], build_mapping=lambda *args: ({}, [])):
+            for data, expected in [(b'', 0), (b'incomplete', 1)]:
+                with patch.object(sys, 'argv', ['classifier', '--strict']), \
+                     patch.object(sys, 'stdin', Binary(data)), \
+                     patch.object(sys, 'stdout', Binary()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(), expected)
+            with patch.object(sys, 'argv', ['classifier', '--mo', '/unselected']), \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 2)
+
     def scan(self, directory, *args, classifier=None):
         environment = dict(os.environ, KILIX_SOUND_HOME=str(directory),
                            KILIX_SOUND_CLASSIFIER=classifier or f"{sys.executable} {ROOT}/tests/fake_classify.py")
