@@ -17,10 +17,12 @@
 #include "kilix_sound_detect.h"
 
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define CHECK(condition)                                                      \
     do {                                                                      \
@@ -94,7 +96,7 @@ typedef struct outcome {
     bool saw_samples;
 } outcome;
 
-static bool listen_through(float min_score, outcome *out)
+static bool listen_through(float min_score, bool no_wait, outcome *out)
 {
     ksd_options options;
     ksd_listener *listener = NULL;
@@ -107,19 +109,30 @@ static bool listen_through(float min_score, outcome *out)
     options.argv = classifier;
     options.min_score = min_score;
     options.log_path = "build/test-listen-ffmpeg.log";
+    options.nonblocking = no_wait;
     if (!ksd_open(&listener, audio_path, &options)) {
+        return false;
+    }
+    if (ksd_fd(listener) < 0 || ksd_reply_fd(listener) < 0) {
+        ksd_close(listener);
         return false;
     }
     while (time(NULL) < deadline) {
         ksd_event events[KSD_CLASS_COUNT];
         size_t count = 0u;
-        struct timespec pause = {0, 20 * 1000 * 1000};
 
         if (!ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+            /* Waiting the way a real caller would: on the audio pipe,
+             * and in the no-wait mode on the reply pipe too. */
+            struct pollfd waiting[2] = {
+                {ksd_fd(listener), POLLIN, 0},
+                {ksd_reply_fd(listener), POLLIN, 0}
+            };
+
             if (ksd_error(listener) != NULL) {
                 break;   /* the file ran out, which is how this ends */
             }
-            (void)nanosleep(&pause, NULL);
+            (void)poll(waiting, no_wait ? 2u : 1u, 20);
             continue;
         }
         out->windows++;
@@ -153,7 +166,7 @@ static bool test_audio_becomes_events(void)
 {
     outcome result;
 
-    CHECK(listen_through(0.25f, &result));
+    CHECK(listen_through(0.25f, false, &result));
     /* Four seconds is three or four whole windows; the last partial one
      * is not a window and is not reported. */
     CHECK(result.windows >= 3u);
@@ -174,9 +187,33 @@ static bool test_the_threshold_is_ours(void)
 {
     outcome result;
 
-    CHECK(listen_through(0.99f, &result));
+    CHECK(listen_through(0.99f, false, &result));
     CHECK(result.windows >= 3u);
     CHECK(result.events == 0u);
+    return true;
+}
+
+/*
+ * The no-wait mode is the same listener with the waiting taken out.
+ *
+ * Same audio, same fake, both modes: every number that comes out - how
+ * many windows, what was heard, how loud - must agree exactly, because
+ * the mode moves the reply to a later step and changes nothing else.
+ */
+static bool test_the_no_wait_mode_hears_the_same(void)
+{
+    outcome patient;
+    outcome hurried;
+
+    CHECK(listen_through(0.25f, false, &patient));
+    CHECK(listen_through(0.25f, true, &hurried));
+    CHECK(hurried.windows == patient.windows);
+    CHECK(hurried.events == patient.events);
+    CHECK(hurried.best_class == patient.best_class);
+    CHECK(hurried.best_score == patient.best_score);
+    CHECK(hurried.peak_level == patient.peak_level);
+    CHECK(hurried.saw_samples == patient.saw_samples);
+    CHECK(patient.windows >= 3u);
     return true;
 }
 
@@ -189,6 +226,333 @@ static bool test_the_allowlist_names_what_it_knows(void)
     CHECK(ksd_class_from_name("knock") == KSD_KNOCK);
     CHECK(ksd_class_from_name("Knock") < 0);
     CHECK(ksd_class_from_name(NULL) < 0);
+    return true;
+}
+
+/*
+ * One classifier, many sources.
+ *
+ * Starting a classifier means loading a model, and a batch job over four
+ * hundred clips should not pay that four hundred times.  The window
+ * protocol carries nothing between windows, so reopening replaces only
+ * the audio leg: after a source ends, the same listener must hear the
+ * next one from a clean slate - fresh counters, no error, same answers.
+ */
+static bool test_a_listener_can_be_pointed_at_the_next_file(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.min_score = 0.25f;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    CHECK(ksd_open(&listener, audio_path, &options));
+    for (int pass = 0; pass < 2; pass++) {
+        const time_t deadline = time(NULL) + 30;
+        uint64_t classified = 0u;
+
+        while (time(NULL) < deadline) {
+            ksd_event events[KSD_CLASS_COUNT];
+            size_t count = 0u;
+
+            if (ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+                classified++;
+                continue;
+            }
+            if (ksd_error(listener) != NULL) {
+                break;
+            }
+            {
+                struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
+
+                (void)poll(&waiting, 1u, 20);
+            }
+        }
+        CHECK(classified >= 3u);
+        CHECK(ksd_windows(listener) == classified);
+        CHECK(ksd_error(listener) != NULL);
+        CHECK(strstr(ksd_error(listener), "audio ended") != NULL);
+        if (pass == 0) {
+            CHECK(ksd_reopen(listener, audio_path));
+            CHECK(ksd_error(listener) == NULL);
+            CHECK(ksd_windows(listener) == 0u);
+        }
+    }
+    CHECK(!ksd_reopen(NULL, audio_path));
+    CHECK(!ksd_reopen(listener, NULL));
+    CHECK(!ksd_reopen(listener, ""));
+    ksd_close(listener);
+    return true;
+}
+
+static double seconds_since(const struct timespec *start)
+{
+    struct timespec now;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)(now.tv_sec - start->tv_sec) +
+           (double)(now.tv_nsec - start->tv_nsec) / 1e9;
+}
+
+/*
+ * A classifier that takes windows and never answers must cost exactly the
+ * configured timeout, once - not a hang.  This is the reply-side twin of
+ * the window-drop guard, and the historical failure mode it pins is a
+ * caller frozen solid behind a wedged model.
+ */
+static bool test_a_silent_classifier_fails_within_its_timeout(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 20;
+    double longest = 0.0;
+    bool opened;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 1;
+    CHECK(setenv("FAKE_STALL", "1", 1) == 0);
+    opened = ksd_open(&listener, audio_path, &options);
+    (void)unsetenv("FAKE_STALL");
+    CHECK(opened);
+    (void)alarm(60);   /* a hang here should be a loud death, not a hang */
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec begin;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        double took;
+        bool stepped;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        stepped = ksd_step(listener, events, KSD_CLASS_COUNT, &count);
+        took = seconds_since(&begin);
+        if (took > longest) {
+            longest = took;
+        }
+        CHECK(!stepped);   /* nothing is ever classified */
+        if (ksd_error(listener) != NULL) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    CHECK(ksd_error(listener) != NULL);
+    CHECK(strstr(ksd_error(listener), "did not answer") != NULL);
+    /* Blocked for the timeout, and only for the timeout. */
+    CHECK(longest >= 0.9);
+    CHECK(longest < 4.0);
+    CHECK(ksd_windows(listener) == 0u);
+    /* A wedged classifier is not worth pointing at anything else. */
+    CHECK(!ksd_reopen(listener, audio_path));
+    {
+        struct timespec begin;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        ksd_close(listener);
+        /* Closing a listener with a wedged child is bounded too. */
+        CHECK(seconds_since(&begin) < 6.0);
+    }
+    (void)alarm(0);
+    return true;
+}
+
+/*
+ * A classifier that falls behind costs windows, never time.
+ *
+ * The fake answers twice up front and then stops taking input, so the
+ * request pipe holds two windows and change: the third window meets a
+ * full pipe and must be dropped promptly and counted, not written.
+ */
+static bool test_a_backlogged_classifier_costs_windows_not_time(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 25;
+    uint64_t classified = 0u;
+    double longest_refusal = 0.0;
+    bool opened;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.min_score = 0.25f;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 1;
+    CHECK(setenv("FAKE_EAGER", "2", 1) == 0);
+    opened = ksd_open(&listener, audio_path, &options);
+    (void)unsetenv("FAKE_EAGER");
+    CHECK(opened);
+    (void)alarm(60);
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec begin;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        double took;
+        bool stepped;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        stepped = ksd_step(listener, events, KSD_CLASS_COUNT, &count);
+        took = seconds_since(&begin);
+        if (stepped) {
+            classified++;
+        } else if (ksd_dropped(listener) > 0u && took > longest_refusal) {
+            longest_refusal = took;
+        }
+        if (ksd_error(listener) != NULL) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    /* Two answers were banked, so exactly two windows land... */
+    CHECK(classified == 2u);
+    /* ...the rest are refused, on the record, and at once. */
+    CHECK(ksd_dropped(listener) >= 1u);
+    CHECK(longest_refusal < 0.5);
+    CHECK(ksd_error(listener) != NULL);
+    CHECK(strstr(ksd_error(listener), "audio ended") != NULL);
+    {
+        struct timespec begin;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        ksd_close(listener);
+        CHECK(seconds_since(&begin) < 6.0);
+    }
+    (void)alarm(0);
+    return true;
+}
+
+/*
+ * A classifier that stops reading mid-window is a timeout, not a hang.
+ *
+ * The drop guard only helps before a window is started: once part of one
+ * is in the pipe, the rest has to follow or the framing is gone, so the
+ * caller waits - and that wait is promised to be bounded by the same
+ * timeout the reply gets.  The fake answers twice up front and sips just
+ * enough of what follows that a third window half-fits: the caller is
+ * left mid-window against a sleeping reader, which must cost the timeout
+ * once, not forever.
+ */
+static bool test_a_classifier_that_stops_mid_window_is_bounded(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 25;
+    uint64_t classified = 0u;
+    double longest = 0.0;
+    bool opened;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.min_score = 0.25f;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 1;
+    CHECK(setenv("FAKE_EAGER", "2", 1) == 0);
+    CHECK(setenv("FAKE_SIP", "12000", 1) == 0);
+    opened = ksd_open(&listener, audio_path, &options);
+    (void)unsetenv("FAKE_EAGER");
+    (void)unsetenv("FAKE_SIP");
+    CHECK(opened);
+    (void)alarm(60);   /* an unbounded write is a loud death, not a hang */
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec begin;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        double took;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        if (ksd_step(listener, events, KSD_CLASS_COUNT, &count)) {
+            classified++;
+        }
+        took = seconds_since(&begin);
+        if (took > longest) {
+            longest = took;
+        }
+        if (ksd_error(listener) != NULL) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    /* The two banked answers land... */
+    CHECK(classified == 2u);
+    CHECK(ksd_windows(listener) == 2u);
+    /* ...and the half-taken window costs the timeout, once. */
+    CHECK(ksd_error(listener) != NULL);
+    CHECK(strstr(ksd_error(listener), "stopped reading") != NULL);
+    CHECK(longest >= 0.9);
+    CHECK(longest < 4.0);
+    {
+        struct timespec begin;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        ksd_close(listener);
+        CHECK(seconds_since(&begin) < 6.0);
+    }
+    (void)alarm(0);
+    return true;
+}
+
+/*
+ * In the no-wait mode a wedged classifier costs nobody any time at all.
+ *
+ * The blocking mode pays the timeout once, sitting still; this mode may
+ * not sit at all.  Every step must come straight back, and the timeout
+ * shows up only as a verdict - reached on whichever step first finds the
+ * deadline behind it.
+ */
+static bool test_a_no_wait_step_never_blocks_on_a_wedged_classifier(void)
+{
+    ksd_options options;
+    ksd_listener *listener = NULL;
+    const time_t deadline = time(NULL) + 20;
+    double longest = 0.0;
+    bool opened;
+
+    ksd_options_init(&options);
+    options.argv = classifier;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.timeout_seconds = 1;
+    options.nonblocking = true;
+    CHECK(setenv("FAKE_STALL", "1", 1) == 0);
+    opened = ksd_open(&listener, audio_path, &options);
+    (void)unsetenv("FAKE_STALL");
+    CHECK(opened);
+    (void)alarm(60);
+    while (time(NULL) < deadline) {
+        ksd_event events[KSD_CLASS_COUNT];
+        size_t count = 0u;
+        struct timespec begin;
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        double took;
+        bool stepped;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        stepped = ksd_step(listener, events, KSD_CLASS_COUNT, &count);
+        took = seconds_since(&begin);
+        if (took > longest) {
+            longest = took;
+        }
+        CHECK(!stepped);   /* nothing is ever classified */
+        if (ksd_error(listener) != NULL) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    CHECK(ksd_error(listener) != NULL);
+    CHECK(strstr(ksd_error(listener), "did not answer") != NULL);
+    /* The whole point: not one step waited for it. */
+    CHECK(longest < 0.25);
+    CHECK(ksd_windows(listener) == 0u);
+    {
+        struct timespec begin;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &begin);
+        ksd_close(listener);
+        CHECK(seconds_since(&begin) < 6.0);
+    }
+    (void)alarm(0);
     return true;
 }
 
@@ -293,6 +657,8 @@ static bool test_rejections(void)
     CHECK(!ksd_open(&listener, audio_path, &options));
     CHECK(!ksd_step(NULL, NULL, 0u, NULL));
     CHECK(ksd_error(NULL) == NULL);
+    CHECK(ksd_fd(NULL) == -1);
+    CHECK(ksd_reply_fd(NULL) == -1);
     CHECK(ksd_scores(NULL) == NULL);
     CHECK(ksd_samples(NULL) == NULL);
     CHECK(ksd_level(NULL) == 0.0f);
@@ -309,8 +675,20 @@ int main(int argc, char **argv)
     } tests[] = {
         {"audio becomes events", test_audio_becomes_events},
         {"the threshold is ours", test_the_threshold_is_ours},
+        {"the no-wait mode hears the same",
+         test_the_no_wait_mode_hears_the_same},
         {"the allowlist names what it knows",
          test_the_allowlist_names_what_it_knows},
+        {"a listener can be pointed at the next file",
+         test_a_listener_can_be_pointed_at_the_next_file},
+        {"a silent classifier fails within its timeout",
+         test_a_silent_classifier_fails_within_its_timeout},
+        {"a backlogged classifier costs windows, not time",
+         test_a_backlogged_classifier_costs_windows_not_time},
+        {"a classifier that stops mid-window is bounded",
+         test_a_classifier_that_stops_mid_window_is_bounded},
+        {"a no-wait step never blocks on a wedged classifier",
+         test_a_no_wait_step_never_blocks_on_a_wedged_classifier},
         {"a missing classifier is survivable",
          test_a_missing_classifier_is_survivable},
         {"threshold policy", test_threshold_policy},

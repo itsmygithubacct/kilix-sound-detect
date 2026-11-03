@@ -13,7 +13,10 @@ WARNINGS := \
 	-Wall -Wextra -Wpedantic -Wconversion -Wshadow \
 	-Wstrict-prototypes -Wmissing-prototypes -Wformat=2
 CFLAGS ?= -O2 -g
-override CFLAGS += -std=c11 -fPIC $(WARNINGS)
+# -MMD -MP: every compile writes down which headers it read, and the
+# include at the bottom of this file replays that next time.  Without it,
+# editing a header rebuilt nothing and the stale objects still linked.
+override CFLAGS += -std=c11 -fPIC $(WARNINGS) -MMD -MP
 
 # Vendored and pinned.  The library depends on nothing but C11, POSIX and
 # the ffmpeg binary; only the command needs pixels, which is why the
@@ -120,3 +123,9 @@ install: all
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# The header dependencies each compile recorded.  Absent on a clean
+# build, hence the dash; the test binaries compile their sources
+# directly, so their .d files sit beside the binaries.
+-include $(LIB_OBJECTS:.o=.d) $(CMD_OBJECTS:.o=.d) $(CMD_VENDOR_OBJECTS:.o=.d)
+-include $(BUILD_DIR)/test-listen.d $(BUILD_DIR)/test-app.d

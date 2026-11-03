@@ -47,6 +47,24 @@ struct ksd_listener {
     float thresholds[KSD_CLASS_COUNT];
     int timeout_ms;
     bool broken;
+    /* Broken by the classifier rather than by the audio ending: a
+     * listener like this cannot be pointed at another source, because
+     * the pipe's framing can no longer be vouched for. */
+    bool wedged;
+    bool nonblocking;
+    /* Where ffmpeg's stderr goes, kept so ksd_reopen can spawn the next
+     * ffmpeg the way the first one was spawned. */
+    char log_path[1024];
+    bool has_log;
+    /* In the no-wait mode a window can be part-way down the pipe or a
+     * reply part-way back when ksd_step returns; this is where either
+     * one stands, and the deadline by which it must finish. */
+    bool writing;
+    bool awaiting;
+    size_t write_offset;
+    size_t reply_filled;
+    int64_t deadline_ms;
+    uint8_t reply[KSD_REPLY_BYTES];
     int16_t window[KSD_WINDOW];
     size_t filled;
     float scores[KSD_CLASS_COUNT];
@@ -90,6 +108,16 @@ static bool fail(ksd_listener *listener, const char *reason)
         listener->broken = true;
     }
     return false;
+}
+
+/* The classifier itself is the problem: the error, plus the mark that
+ * rules out pointing this listener at anything else. */
+static bool fail_wedged(ksd_listener *listener, const char *reason)
+{
+    if (listener != NULL) {
+        listener->wedged = true;
+    }
+    return fail(listener, reason);
 }
 
 const char *ksd_error(const ksd_listener *listener)
@@ -305,13 +333,34 @@ static bool source_is_microphone(const char *source, const char **device)
     return false;
 }
 
+/*
+ * A pipe both ends of which close themselves across exec.
+ *
+ * Every fd here is plumbing between this process and one particular
+ * child; none of them belong in any *other* child.  Without this, each
+ * ffmpeg inherited the write end of its own classifier's stdin - so
+ * closing it here could never say end-of-file - and a long-lived host
+ * spawning subprocesses leaked every listener's pipes into all of them.
+ * The dup2 onto stdin/stdout in the child clears the flag on the copy,
+ * which is the one fd that is supposed to survive.
+ */
+static bool pipe_cloexec(int fds[2])
+{
+    if (pipe(fds) != 0) {
+        return false;
+    }
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return true;
+}
+
 static pid_t spawn_ffmpeg(const char *source, const char *log_path,
                           int *out_fd)
 {
     int pipes[2];
     pid_t child;
 
-    if (pipe(pipes) != 0) {
+    if (!pipe_cloexec(pipes)) {
         return -1;
     }
     child = fork();
@@ -380,6 +429,11 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         argv[count++] = (char *)"1";
         argv[count++] = (char *)"-";
         argv[count] = NULL;
+        /* The parent ignores SIGPIPE for its own writes, and an ignored
+         * disposition would survive the exec.  The child gets the default
+         * it was written against, and the same one every time - not one
+         * disposition for the first listener and another for the rest. */
+        (void)signal(SIGPIPE, SIG_DFL);
         (void)execvp("ffmpeg", argv);
         /* Same reasoning as the classifier: the log is the only place
          * this can still be said. */
@@ -430,6 +484,7 @@ bool ksd_open(
         free(listener);
         return false;
     }
+    listener->nonblocking = options->nonblocking;
     listener->timeout_ms =
         (options->timeout_seconds > 0 ? options->timeout_seconds : 5) * 1000;
     listener->audio_fd = -1;
@@ -459,28 +514,27 @@ bool ksd_open(
             return false;
         }
     }
-    if (pipe(to_child) != 0) {
+    if (!pipe_cloexec(to_child)) {
         free(listener);
         return false;
     }
-    if (pipe(from_child) != 0) {
+    if (!pipe_cloexec(from_child)) {
         (void)close(to_child[0]);
         (void)close(to_child[1]);
         free(listener);
         return false;
     }
     /*
-     * Close-on-exec, so a successful exec closes it and the parent reads
-     * end-of-file.  Anything that arrives instead is the errno that
-     * stopped it.
+     * The status pipe leans on close-on-exec twice over: a successful
+     * exec closes the write end and the parent reads end-of-file.
+     * Anything that arrives instead is the errno that stopped it.
      */
-    if (pipe(status) != 0) {
+    if (!pipe_cloexec(status)) {
         (void)close(to_child[0]); (void)close(to_child[1]);
         (void)close(from_child[0]); (void)close(from_child[1]);
         free(listener);
         return false;
     }
-    (void)fcntl(status[1], F_SETFD, FD_CLOEXEC);
     listener->classifier = fork();
     if (listener->classifier < 0) {
         (void)close(to_child[0]); (void)close(to_child[1]);
@@ -511,6 +565,8 @@ bool ksd_open(
             count++;
         }
         child_argv[count] = NULL;
+        /* Default SIGPIPE, same reasoning as the ffmpeg child. */
+        (void)signal(SIGPIPE, SIG_DFL);
         (void)execvp(child_argv[0], child_argv);
         /*
          * Exec failed, and this is the only moment anything knows why.
@@ -559,15 +615,39 @@ bool ksd_open(
     }
     listener->to_child = to_child[1];
     listener->from_child = from_child[0];
+    /*
+     * The write end must not block.  The mid-window wait in ksd_step is
+     * bounded by polling after a short write - a promise that is only
+     * kept if write() can actually return short.  On a blocking pipe the
+     * same situation is an indefinite sleep inside write(), which is the
+     * wedge all of this exists to prevent.
+     */
+    (void)fcntl(listener->to_child, F_SETFL,
+                fcntl(listener->to_child, F_GETFL) | O_NONBLOCK);
 
-    listener->ffmpeg = spawn_ffmpeg(source, options->log_path,
+    if (options->log_path != NULL) {
+        (void)snprintf(listener->log_path, sizeof(listener->log_path), "%s",
+                       options->log_path);
+        listener->has_log = true;
+    }
+    listener->ffmpeg = spawn_ffmpeg(source,
+                                    listener->has_log ? listener->log_path
+                                                      : NULL,
                                     &listener->audio_fd);
     if (listener->ffmpeg < 0) {
         ksd_close(listener);
         return false;
     }
-    /* A classifier that dies mid-write must not take this process with
-     * it; the failed write is the signal. */
+    /*
+     * A classifier that dies mid-write must not take this process with
+     * it; the failed write is the signal.
+     *
+     * This is process-wide, on purpose, and part of the contract of
+     * opening a listener: a library that writes into pipes owned by
+     * children it cannot vouch for has no business leaving the default
+     * kill-on-EPIPE in force.  Children spawned here are put back to the
+     * default before their exec, so only this process is affected.
+     */
     (void)signal(SIGPIPE, SIG_IGN);
     *out = listener;
     return true;
@@ -616,6 +696,40 @@ void ksd_close(ksd_listener *listener)
     free(listener);
 }
 
+bool ksd_reopen(ksd_listener *listener, const char *source)
+{
+    if (listener == NULL || source == NULL || source[0] == '\0') {
+        return false;
+    }
+    /* A wedged classifier stays wedged, and a window still on its way
+     * down the pipe cannot be abandoned without breaking the framing
+     * for whatever came next.  Both refuse rather than pretend. */
+    if (listener->wedged || listener->writing || listener->awaiting) {
+        return false;
+    }
+    if (listener->audio_fd >= 0) {
+        (void)close(listener->audio_fd);
+        listener->audio_fd = -1;
+    }
+    reap(listener->ffmpeg);
+    (void)memset(listener->window, 0, sizeof(listener->window));
+    (void)memset(listener->scores, 0, sizeof(listener->scores));
+    listener->filled = 0u;
+    listener->level = 0.0f;
+    listener->windows = 0u;
+    listener->dropped = 0u;
+    listener->error[0] = '\0';
+    listener->broken = false;
+    listener->ffmpeg = spawn_ffmpeg(source,
+                                    listener->has_log ? listener->log_path
+                                                      : NULL,
+                                    &listener->audio_fd);
+    if (listener->ffmpeg < 0) {
+        return fail(listener, "the audio cannot be opened");
+    }
+    return true;
+}
+
 /* --------------------------------- steps --------------------------------- */
 
 static bool read_exactly(int fd, uint8_t *bytes, size_t size, int timeout_ms)
@@ -653,21 +767,175 @@ static int compare_events(const void *left, const void *right)
     return 0;
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec now;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/*
+ * A classified window becomes the caller's events.
+ *
+ * The samples in listener->window are the ones this reply describes -
+ * both step modes guarantee that - so the peak is taken here, where they
+ * are already hot, rather than every caller walking them again.
+ */
+static bool deliver(ksd_listener *listener, const uint8_t *reply,
+                    ksd_event *events, size_t capacity, size_t *count)
+{
+    float rows[KSD_REPLY_ROWS][KSD_REPLY_COLUMNS];
+    ksd_event found[KSD_CLASS_COUNT];
+    size_t written = 0u;
+    size_t kept = 0u;
+
+    (void)memcpy(rows, reply, sizeof(rows));
+    {
+        int32_t peak = 0;
+
+        for (size_t i = 0u; i < KSD_WINDOW; i++) {
+            int32_t magnitude = listener->window[i];
+
+            if (magnitude < 0) {
+                magnitude = -magnitude;
+            }
+            if (magnitude > peak) {
+                peak = magnitude;
+            }
+        }
+        listener->level = (float)peak / 32768.0f;
+    }
+
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
+        listener->scores[i] = 0.0f;
+    }
+    for (size_t i = 0u; i < KSD_REPLY_ROWS; i++) {
+        const int class_id = (int)rows[i][0];
+        const float score = rows[i][1];
+
+        if (score <= 0.0f || ksd_label(class_id) == NULL) {
+            continue;
+        }
+        if (score > listener->scores[class_id]) {
+            listener->scores[class_id] = score;
+        }
+    }
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
+        if (listener->scores[i] >= listener->thresholds[i]) {
+            found[kept].class_id = (int)i;
+            found[kept].score = listener->scores[i];
+            kept++;
+        }
+    }
+    qsort(found, kept, sizeof(found[0]), compare_events);
+    for (size_t i = 0u; i < kept && written < capacity && events != NULL;
+         i++) {
+        events[written++] = found[i];
+    }
+    listener->windows++;
+    if (count != NULL) {
+        *count = written;
+    }
+    return true;
+}
+
+/*
+ * Move the rest of the current window into the pipe without waiting.
+ *
+ * True when the whole window is sent and the reply clock has started;
+ * false while some of it still does not fit - the rest goes on a later
+ * step - or on failure, which leaves the listener broken.  The deadline
+ * is pushed along by progress: only a pipe that takes nothing for a
+ * whole timeout is a classifier that stopped reading.
+ */
+static bool push(ksd_listener *listener)
+{
+    const uint8_t *raw = (const uint8_t *)listener->window;
+    const size_t want = sizeof(listener->window);
+
+    while (listener->write_offset < want) {
+        const ssize_t put = write(listener->to_child,
+                                  raw + listener->write_offset,
+                                  want - listener->write_offset);
+
+        if (put > 0) {
+            listener->write_offset += (size_t)put;
+            listener->deadline_ms = now_ms() + listener->timeout_ms;
+            continue;
+        }
+        if (put < 0 && errno == EINTR) {
+            continue;
+        }
+        if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            now_ms() < listener->deadline_ms) {
+            return false;
+        }
+        return fail_wedged(listener, "the classifier stopped reading");
+    }
+    listener->writing = false;
+    listener->awaiting = true;
+    listener->reply_filled = 0u;
+    listener->deadline_ms = now_ms() + listener->timeout_ms;
+    return true;
+}
+
+/* Gather however much of the reply has arrived, without waiting, and
+ * deliver the window on the step that completes it. */
+static bool collect(ksd_listener *listener, ksd_event *events,
+                    size_t capacity, size_t *count)
+{
+    const size_t want = sizeof(listener->reply);
+
+    while (listener->reply_filled < want) {
+        struct pollfd descriptor = {listener->from_child, POLLIN, 0};
+        ssize_t got;
+
+        if (poll(&descriptor, 1u, 0) <= 0) {
+            if (now_ms() < listener->deadline_ms) {
+                return false;   /* not answered yet, and not late yet */
+            }
+            return fail_wedged(listener, "the classifier did not answer in time");
+        }
+        got = read(listener->from_child,
+                   listener->reply + listener->reply_filled,
+                   want - listener->reply_filled);
+        if (got > 0) {
+            listener->reply_filled += (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        return fail_wedged(listener, "the classifier did not answer in time");
+    }
+    listener->awaiting = false;
+    return deliver(listener, listener->reply, events, capacity, count);
+}
+
 bool ksd_step(
     ksd_listener *listener, ksd_event *events, size_t capacity,
     size_t *count)
 {
     uint8_t reply[KSD_REPLY_BYTES];
-    float rows[KSD_REPLY_ROWS][KSD_REPLY_COLUMNS];
-    ksd_event found[KSD_CLASS_COUNT];
-    size_t written = 0u;
-    size_t kept = 0u;
 
     if (count != NULL) {
         *count = 0u;
     }
     if (listener == NULL || listener->broken) {
         return false;
+    }
+    /* Finish what an earlier no-wait step left in flight before taking
+     * any more audio: the window being sent or answered is the one the
+     * samples and scores must keep describing. */
+    if (listener->writing) {
+        if (!push(listener)) {
+            return false;
+        }
+        return collect(listener, events, capacity, count);
+    }
+    if (listener->awaiting) {
+        return collect(listener, events, capacity, count);
     }
     /* Fill a whole window before asking: a partial one would make the
      * pipe self-framing only by accident. */
@@ -723,6 +991,15 @@ bool ksd_step(
                 listener->dropped++;
                 return false;
             }
+            if (listener->nonblocking) {
+                listener->writing = true;
+                listener->write_offset = 0u;
+                listener->deadline_ms = now_ms() + listener->timeout_ms;
+                if (!push(listener)) {
+                    return false;
+                }
+                return collect(listener, events, capacity, count);
+            }
             while (offset < want) {
                 const ssize_t put = write(listener->to_child, raw + offset,
                                           want - offset);
@@ -745,65 +1022,25 @@ bool ksd_step(
                         continue;
                     }
                 }
-                return fail(listener, "the classifier stopped reading");
+                return fail_wedged(listener, "the classifier stopped reading");
             }
         }
     }
     if (!read_exactly(listener->from_child, reply, sizeof(reply),
                       listener->timeout_ms)) {
-        return fail(listener, "the classifier did not answer in time");
+        return fail_wedged(listener, "the classifier did not answer in time");
     }
-    (void)memcpy(rows, reply, sizeof(rows));
+    return deliver(listener, reply, events, capacity, count);
+}
 
-    /* Peak of the window, for a meter.  Done here because the samples are
-     * already hot and every caller would otherwise walk them again. */
-    {
-        int32_t peak = 0;
+int ksd_fd(const ksd_listener *listener)
+{
+    return listener == NULL ? -1 : listener->audio_fd;
+}
 
-        for (size_t i = 0u; i < KSD_WINDOW; i++) {
-            int32_t magnitude = listener->window[i];
-
-            if (magnitude < 0) {
-                magnitude = -magnitude;
-            }
-            if (magnitude > peak) {
-                peak = magnitude;
-            }
-        }
-        listener->level = (float)peak / 32768.0f;
-    }
-
-    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
-        listener->scores[i] = 0.0f;
-    }
-    for (size_t i = 0u; i < KSD_REPLY_ROWS; i++) {
-        const int class_id = (int)rows[i][0];
-        const float score = rows[i][1];
-
-        if (score <= 0.0f || ksd_label(class_id) == NULL) {
-            continue;
-        }
-        if (score > listener->scores[class_id]) {
-            listener->scores[class_id] = score;
-        }
-    }
-    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
-        if (listener->scores[i] >= listener->thresholds[i]) {
-            found[kept].class_id = (int)i;
-            found[kept].score = listener->scores[i];
-            kept++;
-        }
-    }
-    qsort(found, kept, sizeof(found[0]), compare_events);
-    for (size_t i = 0u; i < kept && written < capacity && events != NULL;
-         i++) {
-        events[written++] = found[i];
-    }
-    listener->windows++;
-    if (count != NULL) {
-        *count = written;
-    }
-    return true;
+int ksd_reply_fd(const ksd_listener *listener)
+{
+    return listener == NULL ? -1 : listener->from_child;
 }
 
 const float *ksd_scores(const ksd_listener *listener)

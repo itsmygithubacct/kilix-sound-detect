@@ -142,6 +142,24 @@ typedef struct ksd_options {
     /* Seconds to wait for a reply before deciding the classifier has
      * wedged.  Default 5. */
     int timeout_seconds;
+
+    /*
+     * Never wait on the classifier.  Off by default.
+     *
+     * Off, ksd_step holds the caller while a reply is fetched - up to
+     * timeout_seconds against a wedged model, and a model's inference
+     * time every window against a healthy one.  One listener in a loop
+     * of its own can afford that; a loop running many cameras cannot,
+     * because one slow model stalls all of them.
+     *
+     * On, ksd_step never waits: the window is sent and the call returns
+     * false, the reply is gathered a piece at a time on later steps, and
+     * the events land on the step where it completes - the same scores,
+     * one call later.  The timeout still applies, judged against the
+     * clock rather than sat through.  Poll ksd_fd() and ksd_reply_fd()
+     * to know when a step is worth taking.
+     */
+    bool nonblocking;
 } ksd_options;
 
 void ksd_options_init(ksd_options *options);
@@ -176,6 +194,23 @@ bool ksd_open(
     ksd_listener **listener, const char *source, const ksd_options *options);
 void ksd_close(ksd_listener *listener);
 
+/*
+ * Point an open listener at the next source, keeping the classifier.
+ *
+ * Starting a classifier means starting an interpreter and loading a
+ * model, and a batch job that pays that per clip spends most of its
+ * time paying it.  The window protocol carries nothing from one window
+ * to the next, so the same classifier can hear any number of sources in
+ * turn: only the audio leg is torn down and respawned, and the
+ * counters, scores and error start over.
+ *
+ * Refused - false - when the classifier itself has failed (its error is
+ * the one ksd_error was reporting) or a no-wait window is still in
+ * flight.  A listener whose audio merely ended is exactly what this is
+ * for.  On refusal the listener is unchanged; close it as usual.
+ */
+bool ksd_reopen(ksd_listener *listener, const char *source);
+
 /* The last failure as a short phrase, or NULL.  Never contains a URL. */
 const char *ksd_error(const ksd_listener *listener);
 
@@ -191,6 +226,27 @@ const char *ksd_error(const ksd_listener *listener);
 bool ksd_step(
     ksd_listener *listener, ksd_event *events, size_t capacity,
     size_t *count);
+
+/*
+ * The descriptor to wait on instead of calling ksd_step on a timer.
+ *
+ * It is the audio pipe: readable means a step is worth taking, which
+ * lets a caller with its own poll loop fold a listener in beside
+ * everything else it watches rather than stepping speculatively.
+ * Borrowed - never close it - and -1 without a listener.
+ */
+int ksd_fd(const ksd_listener *listener);
+
+/*
+ * The other descriptor: the classifier's reply pipe.
+ *
+ * Readable means an answer (or the classifier's end) is waiting, which
+ * in the non-blocking mode is the moment a step will finish a window.
+ * A caller polling ksd_fd() alone would still get there - audio keeps
+ * arriving - but this is the fd that says *now*.  Borrowed - never
+ * close it - and -1 without a listener.
+ */
+int ksd_reply_fd(const ksd_listener *listener);
 
 /*
  * Everything the last window scored, thresholded or not: KSD_CLASS_COUNT

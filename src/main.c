@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <float.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,21 +131,17 @@ static bool open_wide(ksd_listener **listener, const char *source, float thresho
  * true; the peaks come back either way, because "nothing crossed" is only
  * useful next to "and the closest it came was 0.31".
  */
-static bool sweep(const char *source, float threshold, int seconds,
-                  bool report, float *peaks, uint64_t *windows)
+static bool sweep_with(ksd_listener *listener, float threshold, int seconds,
+                       bool report, float *peaks, uint64_t *windows)
 {
-    ksd_listener *listener = NULL;
     const time_t deadline = seconds > 0 ? time(NULL) + seconds : 0;
     bool ended_cleanly = false;
+    (void)threshold; /* policy was bound when the listener opened */
 
     for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
         peaks[i] = 0.0f;
     }
     *windows = 0u;
-    if (!open_wide(&listener, source, threshold)) {
-        (void)fprintf(stderr, "kilix-listen: cannot start listening\n");
-        return false;
-    }
     for (;;) {
         ksd_event heard[KSD_CLASS_COUNT];
         size_t count = 0u;
@@ -155,7 +152,7 @@ static bool sweep(const char *source, float threshold, int seconds,
             break;
         }
         if (!ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
-            struct timespec pause = {0, 20 * 1000 * 1000};
+            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
 
             if (ksd_error(listener) != NULL) {
                 ended_cleanly = strcmp(ksd_error(listener), "the audio ended") == 0;
@@ -163,7 +160,8 @@ static bool sweep(const char *source, float threshold, int seconds,
                     (void)fprintf(stderr, "kilix-listen: %s\n", ksd_error(listener));
                 break;
             }
-            (void)nanosleep(&pause, NULL);
+            /* Woken by audio rather than by a metronome. */
+            (void)poll(&waiting, 1u, 20);
             continue;
         }
         scores = ksd_scores(listener);
@@ -194,8 +192,27 @@ static bool sweep(const char *source, float threshold, int seconds,
             }
         }
     }
-    ksd_close(listener);
     return ended_cleanly && *windows > 0u;
+}
+
+/* Open, sweep, close: the one-source flavour. */
+static bool sweep(const char *source, float threshold, int seconds,
+                  bool report, float *peaks, uint64_t *windows)
+{
+    ksd_listener *listener = NULL;
+    bool ended;
+
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
+        peaks[i] = 0.0f;
+    }
+    *windows = 0u;
+    if (!open_wide(&listener, source, threshold)) {
+        (void)fprintf(stderr, "kilix-listen: cannot start listening\n");
+        return false;
+    }
+    ended = sweep_with(listener, threshold, seconds, report, peaks, windows);
+    ksd_close(listener);
+    return ended;
 }
 
 static void print_peaks(const float *peaks, uint64_t windows, float threshold)
@@ -330,6 +347,7 @@ static int command_play(const char *path, double gain_db, float threshold)
 static int command_audition(char **paths, int count, double gain_db,
                             float threshold, const char *note)
 {
+    ksd_listener *listener = NULL;
     size_t judged = 0u;
 
     for (int i = 0; i < count; i++) {
@@ -344,7 +362,24 @@ static int command_audition(char **paths, int count, double gain_db,
             continue;
         }
         (void)printf("\n[%d/%d] %s\n", i + 1, count, paths[i]);
-        if (!sweep(paths[i], threshold, 0, false, peaks, &windows)) return 1;
+        /*
+         * One classifier for the whole pile.  Reopening moves only the
+         * audio leg, so four hundred clips load the model once rather
+         * than four hundred times; if a clip breaks the listener, the
+         * next one starts fresh.
+         */
+        if (listener != NULL && !ksd_reopen(listener, paths[i])) {
+            ksd_close(listener);
+            listener = NULL;
+        }
+        if (listener == NULL && !open_wide(&listener, paths[i], threshold)) {
+            (void)fprintf(stderr, "kilix-listen: cannot start listening\n");
+            return 1;
+        }
+        if (!sweep_with(listener, threshold, 0, false, peaks, &windows)) {
+            ksd_close(listener);
+            return 1;
+        }
         print_peaks(peaks, windows, threshold);
         best = strongest(peaks, &score);
         if (best < 0) {
@@ -357,12 +392,14 @@ static int command_audition(char **paths, int count, double gain_db,
 
             if (!ksd_play(paths[i], gain_db)) {
                 (void)fprintf(stderr, "kilix-listen: cannot play it\n");
+                ksd_close(listener);
                 return 1;
             }
             (void)printf("  was that %s?  [y]es [n]o [u]nclear [r]epeat "
                          "[s]kip [q]uit: ", ksd_label(best));
             (void)fflush(stdout);
             if (fgets(answer, sizeof(answer), stdin) == NULL) {
+                ksd_close(listener);
                 return 0;
             }
             answer[strcspn(answer, "\r\n")] = '\0';
@@ -374,6 +411,7 @@ static int command_audition(char **paths, int count, double gain_db,
             }
             if (answer[0] == 'q') {
                 (void)printf("%zu judged\n", judged);
+                ksd_close(listener);
                 return 0;
             }
             if (!ksd_verdict_parse(answer, &verdict)) {
@@ -384,6 +422,7 @@ static int command_audition(char **paths, int count, double gain_db,
                                note)) {
                 (void)fprintf(stderr, "kilix-listen: cannot write the "
                                       "label file\n");
+                ksd_close(listener);
                 return 1;
             }
             judged++;
@@ -391,6 +430,7 @@ static int command_audition(char **paths, int count, double gain_db,
         }
     }
     (void)printf("\n%zu judged\n", judged);
+    ksd_close(listener);
     return 0;
 }
 
