@@ -146,6 +146,16 @@ typedef struct ksd_options {
 
 void ksd_options_init(ksd_options *options);
 
+/* Read UTF-8 class=score lines. NULL/empty path uses fallback for every class.
+ * Blank lines and # comments are allowed. Unknown/duplicate classes, nonfinite
+ * scores and values outside [0,1] are errors. On error out is unchanged.
+ * ksd_open reads KILIX_SOUND_THRESHOLDS with options.min_score as fallback. */
+bool ksd_thresholds_load(const char *path, float fallback,
+                         float out[KSD_CLASS_COUNT]);
+float ksd_threshold(const ksd_listener *listener, int class_id);
+bool ksd_set_thresholds(ksd_listener *listener,
+                        const float values[KSD_CLASS_COUNT]);
+
 /*
  * Start listening to `source`.
  *

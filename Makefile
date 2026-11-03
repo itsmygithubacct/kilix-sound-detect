@@ -52,7 +52,11 @@ TESTS := $(BUILD_DIR)/test-listen $(BUILD_DIR)/test-app
 
 # The classifier and the model fetcher are spawned by name, so a command
 # installed without them is a program that can never hear anything.
-TOOLS := tools/kilix-listen-classify tools/kilix-sound-fetch-model
+TOOLS := tools/kilix-listen-classify tools/kilix-sound-fetch-model \
+	tools/kilix-sound-runtime tools/kilix-sound-evaluate
+TOOL_DATA := tools/kilix_sound_common.py tools/kilix_sound_runtime.py \
+	tools/kilix_sound_eval.py tools/yamnet-requirements.txt \
+	tools/yamnet-LICENSE.txt tools/yamnet-AUDIOSET.txt
 
 .DEFAULT_GOAL := all
 .PHONY: all test sanitize install clean
@@ -96,6 +100,7 @@ test: $(TESTS) $(COMMAND)
 	done; \
 	printf '\n== %s --selftest ==\n' "$(COMMAND)"; \
 	$(COMMAND) --selftest; \
+	python3 -B -m unittest discover -s tests -p 'test_*.py'; \
 	printf '\nall test suites passed\n'
 
 sanitize: CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -107,6 +112,7 @@ install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
 	$(INSTALL) -m 755 $(TOOLS) $(DESTDIR)$(PREFIX)/bin/
+	$(INSTALL) -m 644 $(TOOL_DATA) $(DESTDIR)$(PREFIX)/bin/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/include
 	$(INSTALL) -m 644 include/kilix_sound_detect.h $(DESTDIR)$(PREFIX)/include/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib

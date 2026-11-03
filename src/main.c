@@ -11,6 +11,9 @@
 #include "ksd_app.h"
 #include "ksd_ui.h"
 
+#include <errno.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,7 +45,8 @@ static int usage(FILE *stream)
         "\n"
         "  --seconds N   stop after this long (scan)\n"
         "  --render FILE compose one frame of the view to a PPM and exit\n"
-        "  --threshold F what counts as heard, default 0.50\n"
+        "  --threshold F fallback threshold, default 0.50\n"
+        "  --thresholds FILE per-event class=score overrides\n"
         "  --gain DB     amplify for playback; camera audio is quiet\n"
         "  --note TEXT   goes in the label file\n"
         "\n"
@@ -79,7 +83,17 @@ static bool parse(settings *out, int argc, char **argv, int from)
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             out->seconds = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--threshold") == 0 && i + 1 < argc) {
-            out->threshold = (float)atof(argv[++i]);
+            char *end;
+            const char *value = argv[++i];
+            double parsed;
+            errno = 0;
+            parsed = strtod(value, &end);
+            if (end == value || *end != '\0' || errno != 0 ||
+                !isfinite(parsed) || parsed < 0.0 || parsed > 1.0 ||
+                (parsed > 0.0 && parsed < (double)FLT_MIN)) return false;
+            out->threshold = (float)parsed;
+        } else if (strcmp(argv[i], "--thresholds") == 0 && i + 1 < argc) {
+            if (setenv("KILIX_SOUND_THRESHOLDS", argv[++i], 1) != 0) return false;
         } else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) {
             out->gain_db = atof(argv[++i]);
         } else if (strcmp(argv[i], "--note") == 0 && i + 1 < argc) {
@@ -95,20 +109,14 @@ static bool parse(settings *out, int argc, char **argv, int from)
     return out->threshold >= 0.0f && out->threshold <= 1.0f;
 }
 
-/*
- * Open a listener wide: the caller thresholds.
- *
- * Every command here wants the quiet classes for something - a meter, a
- * summary, a peak table - and a listener that has already thrown them
- * away cannot hand them back.
- */
-static bool open_wide(ksd_listener **listener, const char *source)
+/* Raw scores remain available regardless of the event policy. */
+static bool open_wide(ksd_listener **listener, const char *source, float threshold)
 {
     ksd_options options;
     char log_path[KSD_PATH_MAX];
 
     ksd_options_init(&options);
-    options.min_score = 0.0f;
+    options.min_score = threshold;
     if (ksd_paths_file(log_path, sizeof(log_path), "ffmpeg.log")) {
         options.log_path = log_path;
     }
@@ -133,7 +141,7 @@ static bool sweep(const char *source, float threshold, int seconds,
         peaks[i] = 0.0f;
     }
     *windows = 0u;
-    if (!open_wide(&listener, source)) {
+    if (!open_wide(&listener, source, threshold)) {
         (void)fprintf(stderr, "kilix-listen: cannot start listening\n");
         return false;
     }
@@ -150,8 +158,9 @@ static bool sweep(const char *source, float threshold, int seconds,
             struct timespec pause = {0, 20 * 1000 * 1000};
 
             if (ksd_error(listener) != NULL) {
-                /* The file ran out, which is how a file ends. */
-                ended_cleanly = true;
+                ended_cleanly = strcmp(ksd_error(listener), "the audio ended") == 0;
+                if (!ended_cleanly)
+                    (void)fprintf(stderr, "kilix-listen: %s\n", ksd_error(listener));
                 break;
             }
             (void)nanosleep(&pause, NULL);
@@ -170,7 +179,7 @@ static bool sweep(const char *source, float threshold, int seconds,
                 if (scores[i] > peaks[i]) {
                     peaks[i] = scores[i];
                 }
-                if (report && scores[i] >= threshold &&
+                if (report && scores[i] >= ksd_threshold(listener, (int)i) &&
                     used + 24u < sizeof(line)) {
                     used += (size_t)snprintf(line + used, sizeof(line) - used,
                                              "%s%s %.2f", used > 0u ? "  " : "",
@@ -186,12 +195,15 @@ static bool sweep(const char *source, float threshold, int seconds,
         }
     }
     ksd_close(listener);
-    return ended_cleanly;
+    return ended_cleanly && *windows > 0u;
 }
 
 static void print_peaks(const float *peaks, uint64_t windows, float threshold)
 {
     bool any = false;
+    float thresholds[KSD_CLASS_COUNT];
+    if (!ksd_thresholds_load(getenv("KILIX_SOUND_THRESHOLDS"), threshold, thresholds))
+        return;
 
     (void)printf("%llu window%s\n", (unsigned long long)windows,
                  windows == 1u ? "" : "s");
@@ -200,7 +212,7 @@ static void print_peaks(const float *peaks, uint64_t windows, float threshold)
             continue;
         }
         (void)printf("  %-8s %.2f%s\n", ksd_label((int)i), (double)peaks[i],
-                     peaks[i] >= threshold ? "  <- heard" : "");
+                     peaks[i] >= thresholds[i] ? "  <- heard" : "");
         any = true;
     }
     if (!any) {
@@ -237,7 +249,7 @@ static int command_listen(const char *source, float threshold,
     int status;
 
     ksd_options_init(&options);
-    options.min_score = 0.0f;
+    options.min_score = threshold;
     if (ksd_paths_file(log_path, sizeof(log_path), "ffmpeg.log")) {
         options.log_path = log_path;
     }
@@ -282,7 +294,7 @@ static int command_scan(const char *source, float threshold, int seconds)
 
     ksd_redact(source, safe, sizeof(safe));
     (void)printf("listening to %s\n", safe);
-    (void)sweep(source, threshold, seconds, true, peaks, &windows);
+    if (!sweep(source, threshold, seconds, true, peaks, &windows)) return 1;
     print_peaks(peaks, windows, threshold);
     return 0;
 }
@@ -297,7 +309,7 @@ static int command_play(const char *path, double gain_db, float threshold)
         return 1;
     }
     (void)printf("%s\n", path);
-    (void)sweep(path, threshold, 0, false, peaks, &windows);
+    if (!sweep(path, threshold, 0, false, peaks, &windows)) return 1;
     print_peaks(peaks, windows, threshold);
     if (!ksd_play(path, gain_db)) {
         (void)fprintf(stderr,
@@ -332,7 +344,7 @@ static int command_audition(char **paths, int count, double gain_db,
             continue;
         }
         (void)printf("\n[%d/%d] %s\n", i + 1, count, paths[i]);
-        (void)sweep(paths[i], threshold, 0, false, peaks, &windows);
+        if (!sweep(paths[i], threshold, 0, false, peaks, &windows)) return 1;
         print_peaks(peaks, windows, threshold);
         best = strongest(peaks, &score);
         if (best < 0) {
@@ -425,7 +437,7 @@ static int command_label(int argc, char **argv)
         uint64_t windows = 0u;
         float best = 0.0f;
 
-        (void)sweep(argv[0], 0.0f, 0, false, peaks, &windows);
+        if (!sweep(argv[0], 0.0f, 0, false, peaks, &windows)) return 1;
         class_id = strongest(peaks, &best);
         if (class_id < 0) {
             (void)fprintf(stderr,

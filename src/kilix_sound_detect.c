@@ -10,7 +10,10 @@
 #include "kilix_sound_detect.h"
 
 #include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
+#include <float.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -41,7 +44,7 @@ struct ksd_listener {
     int audio_fd;
     int to_child;
     int from_child;
-    float min_score;
+    float thresholds[KSD_CLASS_COUNT];
     int timeout_ms;
     bool broken;
     int16_t window[KSD_WINDOW];
@@ -105,6 +108,94 @@ void ksd_options_init(ksd_options *options)
     (void)memset(options, 0, sizeof(*options));
     options->min_score = 0.5f;
     options->timeout_seconds = 5;
+}
+
+static char *trim(char *text)
+{
+    char *end;
+    while (isspace((unsigned char)*text)) text++;
+    end = text + strlen(text);
+    while (end > text && isspace((unsigned char)end[-1])) *--end = '\0';
+    return text;
+}
+
+bool ksd_thresholds_load(const char *path, float fallback,
+                         float out[KSD_CLASS_COUNT])
+{
+    float values[KSD_CLASS_COUNT];
+    bool seen[KSD_CLASS_COUNT] = {false};
+    char *line = NULL;
+    size_t capacity = 0u;
+    ssize_t length;
+    FILE *file = NULL;
+    bool valid = true;
+    if (out == NULL || !isfinite(fallback) || fallback < 0.0f || fallback > 1.0f) {
+        errno = EINVAL;
+        return false;
+    }
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) values[i] = fallback;
+    if (path != NULL && path[0] != '\0') {
+        file = fopen(path, "r");
+        if (file == NULL) return false;
+        while ((length = getline(&line, &capacity, file)) >= 0) {
+            char *text;
+            char *equal;
+            char *end;
+            int class_id;
+            double parsed;
+            float value;
+            if (length > 255 || memchr(line, '\0', (size_t)length) != NULL) {
+                valid = false;
+                break;
+            }
+            text = trim(line);
+            if (text[0] == '\0' || text[0] == '#') continue;
+            equal = strchr(text, '=');
+            if (equal == NULL) { valid = false; break; }
+            *equal++ = '\0';
+            class_id = ksd_class_from_name(trim(text));
+            if (class_id < 0 || seen[class_id]) { valid = false; break; }
+            equal = trim(equal);
+            if (strspn(equal, "0123456789+-.eE") != strlen(equal)) {
+                valid = false; break;
+            }
+            errno = 0;
+            parsed = strtod(equal, &end);
+            if (end == equal || errno != 0 || *trim(end) != '\0' ||
+                !isfinite(parsed) || parsed < 0.0 || parsed > 1.0 ||
+                (parsed > 0.0 && parsed < (double)FLT_MIN)) {
+                valid = false;
+                break;
+            }
+            value = (float)parsed;
+            seen[class_id] = true;
+            values[class_id] = value;
+        }
+        free(line);
+        if (ferror(file)) valid = false;
+        if (fclose(file) != 0) valid = false;
+    }
+    if (!valid) { errno = EINVAL; return false; }
+    (void)memcpy(out, values, sizeof(values));
+    return true;
+}
+
+float ksd_threshold(const ksd_listener *listener, int class_id)
+{
+    return listener != NULL && ksd_label(class_id) != NULL
+               ? listener->thresholds[class_id] : -1.0f;
+}
+
+bool ksd_set_thresholds(ksd_listener *listener,
+                        const float values[KSD_CLASS_COUNT])
+{
+    if (listener == NULL || values == NULL) return false;
+    for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
+        if (!isfinite(values[i]) || values[i] < 0.0f || values[i] > 1.0f)
+            return false;
+    }
+    (void)memcpy(listener->thresholds, values, sizeof(listener->thresholds));
+    return true;
 }
 
 /* ------------------------- finding the classifier ------------------------ */
@@ -334,7 +425,11 @@ bool ksd_open(
     if (listener == NULL) {
         return false;
     }
-    listener->min_score = options->min_score;
+    if (!ksd_thresholds_load(getenv("KILIX_SOUND_THRESHOLDS"),
+                             options->min_score, listener->thresholds)) {
+        free(listener);
+        return false;
+    }
     listener->timeout_ms =
         (options->timeout_seconds > 0 ? options->timeout_seconds : 5) * 1000;
     listener->audio_fd = -1;
@@ -596,6 +691,17 @@ bool ksd_step(
             if (got < 0 && errno == EINTR) {
                 continue;
             }
+            if (got < 0) return fail(listener, "audio read failed");
+            /* EOF is successful only when the decoder exited successfully.
+             * Reap without blocking a live caller; retry while it is exiting. */
+            {
+                int status = 0;
+                pid_t ended = waitpid(listener->ffmpeg, &status, WNOHANG);
+                if (ended == 0 || (ended < 0 && errno == EINTR)) return false;
+                listener->ffmpeg = 0;
+                if (ended < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                    return fail(listener, "audio decoder failed");
+            }
             return fail(listener, "the audio ended");
         }
         listener->filled = 0u;
@@ -682,7 +788,7 @@ bool ksd_step(
         }
     }
     for (size_t i = 0u; i < KSD_CLASS_COUNT; i++) {
-        if (listener->scores[i] >= listener->min_score) {
+        if (listener->scores[i] >= listener->thresholds[i]) {
             found[kept].class_id = (int)i;
             found[kept].score = listener->scores[i];
             kept++;

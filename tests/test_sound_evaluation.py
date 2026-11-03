@@ -1,0 +1,102 @@
+import copy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import kilix_sound_eval as evaluation
+from kilix_sound_common import CLASSES
+
+
+def fixture():
+    data = {"schema": evaluation.SCHEMA, "classes": CLASSES, "domain": "synthetic unit fixture",
+            "annotation_protocol": "Constructed timestamps; no model-quality evidence.",
+            "calibration": {"far_per_hour_max": 0, "minimum_positive_events": 1,
+                            "minimum_background_hours": .001, "episode_gap_s": .05, "candidates": [.3, .5, .7, .9]},
+            "recordings": [{"id": "a", "group": "group-a", "split": "development", "duration_s": 10,
+                            "audio": "a.wav", "sha256": "0" * 64, "coverage": {"dog": [[0, 10]]},
+                            "events": [{"class": "dog", "start": .2, "end": .8, "annotation_source": "synthetic"}],
+                            "weak_positive": []}]}
+    frames = []
+    for start, score in [(0, .8), (1, .4), (2, .1), (3, .6), (4, .6), (5, .1)]:
+        values = dict.fromkeys(CLASSES, 0)
+        values["dog"] = score
+        frames.append({"start": start + .025, "end": start + 1, "decision_time": start + 1, "scores": values})
+    scores = {"schema": "kilix.sound-scores/1", "manifest_sha256": "manifest", "split": "development",
+              "control": "deployed", "records": [{"id": "a", "frames": frames}]}
+    return data, scores
+
+
+class EvaluationTests(unittest.TestCase):
+    def test_event_recall_false_alarm_exposure_and_unknowns(self):
+        data, scores = fixture()
+        result = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), .05)
+        dog = result["dog"]
+        self.assertEqual(dog["positive_events"], 1)
+        self.assertEqual(dog["event_recall"], 1)
+        self.assertEqual(dog["false_alarms"], 1)  # adjacent positive frames form one alarm
+        self.assertAlmostEqual(dog["background_hours"], 9.4 / 3600)
+        self.assertAlmostEqual(dog["false_alarms_per_hour"], 3600 / 9.4)
+        self.assertIsNone(result["speech"]["false_alarms_per_hour"])
+        self.assertIsNone(result["speech"]["event_recall"])
+
+    def test_one_alarm_cannot_recall_two_events_and_matching_is_maximal(self):
+        self.assertEqual(evaluation.matched([[0, 5]], [[.5, 1], [3, 4]]), 1)
+        self.assertEqual(evaluation.matched([[0, 5], [0, 2]], [[.5, 1], [3, 4]]), 2)
+
+    def test_unknown_intervals_do_not_become_background_or_bridge_episodes(self):
+        data, scores = fixture()
+        data["recordings"][0]["coverage"] = {"dog": [[0, 1], [4, 5]]}
+        dog = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), 5)["dog"]
+        self.assertEqual(dog["false_alarms"], 1)
+        self.assertAlmostEqual(dog["background_hours"], 1.4 / 3600)
+        self.assertEqual(dog["ignored_unreviewed_windows"], 4)
+
+    def test_only_development_can_calibrate_and_missing_labels_keep_defaults(self):
+        data, scores = fixture()
+        config = evaluation.calibrate(data, scores, "manifest", "devscores")
+        self.assertAlmostEqual(config["thresholds"]["dog"], .7)
+        self.assertEqual(config["thresholds"]["speech"], .5)
+        scores["split"] = "confirmation"
+        with self.assertRaises(ValueError):
+            evaluation.calibrate(data, scores, "manifest", "scores")
+
+    def test_weak_positive_clip_labels_cannot_calibrate(self):
+        data, scores = fixture()
+        row = data["recordings"][0]
+        row.update(coverage={}, events=[], weak_positive=["dog"])
+        config = evaluation.calibrate(data, scores, "manifest", "scores")
+        self.assertEqual(set(config["thresholds"].values()), {.5})
+        result = evaluation.evaluate(data, scores, config, "manifest", "config")["metrics"]["dog"]
+        self.assertEqual(result["weak_clip_recall"], 1)
+        self.assertIsNone(result["event_recall"])
+        self.assertIsNone(result["false_alarms_per_hour"])
+
+    def test_group_leakage_and_incomplete_score_files_fail(self):
+        data, scores = fixture()
+        other = copy.deepcopy(data["recordings"][0])
+        other.update(id="b", split="confirmation")
+        data["recordings"].append(other)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                evaluation.manifest(path)
+        data["recordings"].pop()
+        scores["records"] = []
+        with self.assertRaises(ValueError):
+            evaluation.validate_scores(data, scores, "manifest")
+
+    def test_confirmation_refuses_new_preprocessing_choice(self):
+        data, scores = fixture()
+        config = evaluation.calibrate(data, scores, "manifest", "devscores")
+        data["recordings"][0]["split"] = scores["split"] = "confirmation"
+        scores["control"] = "linear"
+        with self.assertRaises(ValueError):
+            evaluation.evaluate(data, scores, config, "manifest", "config")
+
+
+if __name__ == "__main__":
+    unittest.main()

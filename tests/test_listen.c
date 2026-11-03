@@ -16,6 +16,7 @@
 
 #include "kilix_sound_detect.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -238,6 +239,41 @@ static bool test_a_missing_classifier_is_survivable(void)
     return true;
 }
 
+static bool test_threshold_policy(void)
+{
+    const char *path = "build/test-thresholds.conf";
+    float values[KSD_CLASS_COUNT];
+    outcome result;
+    FILE *file = fopen(path, "w");
+    CHECK(file != NULL);
+    (void)fputs("# per-event overrides\nspeech = .3\ndog = 0.9\n", file);
+    CHECK(fclose(file) == 0);
+    CHECK(ksd_thresholds_load(path, 0.5f, values));
+    CHECK(values[KSD_SPEECH] == 0.3f && values[KSD_DOG] == 0.9f);
+    CHECK(values[KSD_KNOCK] == 0.5f);
+    CHECK(setenv("KILIX_SOUND_THRESHOLDS", path, 1) == 0);
+    CHECK(listen_through(0.5f, &result));
+    CHECK(result.windows == 4u && result.events == 4u);
+    CHECK(result.best_class == KSD_SPEECH);
+    CHECK(unsetenv("KILIX_SOUND_THRESHOLDS") == 0);
+    {
+        const char *bad[] = {"dog=nan\n", "dog=1.1\n", "cat=.5\n",
+            "dog=.5\ndog=.6\n", "dog=.5junk\n", "dog=0x1p-1\n", "dog=1e-99\n", "dog=1.00000001\n"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            file = fopen(path, "w");
+            CHECK(file != NULL);
+            (void)fputs(bad[i], file);
+            CHECK(fclose(file) == 0);
+            CHECK(!ksd_thresholds_load(path, 0.5f, values));
+            CHECK(values[KSD_DOG] == 0.9f); /* Failed reads are atomic. */
+        }
+    }
+    CHECK(!ksd_thresholds_load(path, NAN, values));
+    CHECK(!ksd_thresholds_load("build/no-such-threshold-file", 0.5f, values));
+    CHECK(ksd_threshold(NULL, 0) < 0.0f);
+    return true;
+}
+
 static bool test_rejections(void)
 {
     ksd_listener *listener = NULL;
@@ -277,6 +313,7 @@ int main(int argc, char **argv)
          test_the_allowlist_names_what_it_knows},
         {"a missing classifier is survivable",
          test_a_missing_classifier_is_survivable},
+        {"threshold policy", test_threshold_policy},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

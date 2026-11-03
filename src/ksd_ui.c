@@ -72,7 +72,7 @@ static void draw_header(sr_canvas *frame, const char *title, float threshold,
         sr_text(frame, 8.0f, 7.0f, line, TEXT, 1.0f, 1);
     }
     (void)snprintf(line, sizeof(line),
-                   "threshold %.2f   %llu window%s   %ld:%02ld",
+                   "fallback %.2f   %llu window%s   %ld:%02ld",
                    (double)threshold, (unsigned long long)windows,
                    windows == 1u ? "" : "s", elapsed / 60, elapsed % 60);
     /* Measured, not guessed at six pixels a character: the right-hand end
@@ -129,7 +129,7 @@ static void draw_wave(sr_canvas *frame, const int16_t *samples, int y,
 }
 
 static void draw_bars(sr_canvas *frame, const float *scores,
-                      const float *peaks, float threshold, int y)
+                      const float *peaks, ksd_listener *listener, int y)
 {
     const int label_width = 76;
     const int left = 8 + label_width;
@@ -139,6 +139,7 @@ static void draw_bars(sr_canvas *frame, const float *scores,
         const int row = y + i * ROW_HEIGHT;
         const float score = scores != NULL ? scores[i] : 0.0f;
         const uint32_t colour = class_colour(i);
+        const float threshold = ksd_threshold(listener, i);
         const bool over = score >= threshold;
         char value[16];
 
@@ -151,6 +152,11 @@ static void draw_bars(sr_canvas *frame, const float *scores,
                          (float)width * score, 16.0f, colour,
                          over ? 1.0f : 0.45f);
         }
+        {
+            const float x = (float)left + (float)width * threshold;
+            sr_line(frame, x, (float)row, x, (float)(row + 16), 1.0f,
+                    LINE, 0.7f, 4, 4);
+        }
         /* Peak-hold: what it nearly said, a moment ago. */
         if (peaks != NULL && peaks[i] > 0.01f) {
             const float x = (float)left + (float)width * peaks[i];
@@ -162,16 +168,7 @@ static void draw_bars(sr_canvas *frame, const float *scores,
         sr_text(frame, (float)(left + width + 8), (float)(row + 4), value,
                 over ? TEXT : DIM, 1.0f, 1);
     }
-    /* The line itself, drawn across every bar: a threshold you cannot see
-     * is a number you cannot choose. */
-    {
-        const float x = (float)left + (float)width * threshold;
 
-        /* Dashed, so it reads as a setting rather than as data. */
-        sr_line(frame, x, (float)y - 4.0f, x,
-                (float)(y + (int)KSD_CLASS_COUNT * ROW_HEIGHT), 1.0f, LINE,
-                0.7f, 4, 4);
-    }
 }
 
 static void draw_log(sr_canvas *frame, const log_entry *entries, size_t count,
@@ -215,7 +212,7 @@ static void compose(sr_canvas *frame, ksd_listener *listener,
     sr_clear(frame, BACKDROP);
     draw_header(frame, title, threshold, ksd_windows(listener), started);
     draw_wave(frame, ksd_samples(listener), wave_y, wave_h);
-    draw_bars(frame, ksd_scores(listener), peaks, threshold, bars_y);
+    draw_bars(frame, ksd_scores(listener), peaks, listener, bars_y);
     draw_log(frame, log, log_count,
              bars_y + (int)KSD_CLASS_COUNT * ROW_HEIGHT + 12);
     sr_text(frame, 8.0f, (float)(frame->h - 16),
@@ -253,7 +250,7 @@ int ksd_ui_render(
                 if (scores[i] > peaks[i]) {
                     peaks[i] = scores[i];
                 }
-                if (scores[i] >= threshold) {
+                if (scores[i] >= ksd_threshold(listener, (int)i)) {
                     interesting = true;
                     if (log_count < 8u) {
                         log[log_count].when = time(NULL);
@@ -277,6 +274,9 @@ int ksd_ui_render(
         }
         (void)nanosleep(&pause, NULL);
     }
+    if (ksd_windows(listener) == 0u ||
+        (ksd_error(listener) != NULL && strcmp(ksd_error(listener), "the audio ended") != 0))
+        return 1;
     if (!sr_canvas_init(&frame, width, height)) {
         return 1;
     }
@@ -350,17 +350,12 @@ int ksd_ui_run(ksd_listener *listener, const char *title, float threshold)
         if (ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
             const float *scores = ksd_scores(listener);
 
-            /*
-             * The threshold applied here rather than in the listener,
-             * which is opened wide open.  `[` and `]` have to change what
-             * counts as heard, and they cannot if the filtering already
-             * happened a layer down.
-             */
+            /* Views and event callers share the listener policy. */
             for (size_t i = 0u; i < KSD_CLASS_COUNT && scores != NULL; i++) {
                 if (scores[i] > peaks[i]) {
                     peaks[i] = scores[i];
                 }
-                if (scores[i] < threshold) {
+                if (scores[i] < ksd_threshold(listener, (int)i)) {
                     continue;
                 }
                 if (log_count == sizeof(log) / sizeof(log[0])) {
@@ -399,6 +394,16 @@ int ksd_ui_run(ksd_listener *listener, const char *title, float threshold)
                 running = false;
                 break;
             }
+            if (key.key == '[' || key.key == ']') {
+                float values[KSD_CLASS_COUNT];
+                float delta = key.key == '[' ? -0.05f : 0.05f;
+                for (int i = 0; i < (int)KSD_CLASS_COUNT; i++) {
+                    values[i] = ksd_threshold(listener, i) + delta;
+                    if (values[i] < 0.0f) values[i] = 0.0f;
+                    if (values[i] > 1.0f) values[i] = 1.0f;
+                }
+                (void)ksd_set_thresholds(listener, values);
+            }
             if (key.key == '[') {
                 threshold -= 0.05f;
             } else if (key.key == ']') {
@@ -417,6 +422,7 @@ int ksd_ui_run(ksd_listener *listener, const char *title, float threshold)
     kittyts_stop(&session);
     if (ksd_error(listener) != NULL) {
         (void)fprintf(stderr, "kilix-listen: %s\n", ksd_error(listener));
+        if (strcmp(ksd_error(listener), "the audio ended") != 0) return 1;
     }
-    return 0;
+    return ksd_windows(listener) > 0u ? 0 : 1;
 }

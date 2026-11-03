@@ -175,3 +175,6 @@ is nobody else's. `KILIX_SOUND_HOME` overrides it.
 
 MIT. See `LICENSE`. The model it fetches is Apache-2.0 and is not part of this
 repository.
+
+Per-event thresholds, runtime integrity and timestamped evaluation are described
+in [the evaluation guide](docs/EVALUATION.md).

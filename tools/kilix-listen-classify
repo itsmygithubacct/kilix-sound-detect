@@ -23,7 +23,7 @@ index is deliberate: the label list travels inside the model file, so a
 different or newer model re-resolves rather than silently reporting
 "gunshot" for whatever now sits at index 421.
 
-Without a model this reports nothing, which is the honest answer: the
+Without a model the legacy pipe reports nothing; --strict fails instead: the
 caller keeps recording and keeps seeing.
 
   --model FILE      a .tflite (YAMNet) or .onnx classifier
@@ -41,33 +41,7 @@ ROWS, COLUMNS = 20, 6
 RATE = 16000
 WINDOW_BYTES = RATE * 2
 
-# Must match ksd_class in kilix_sound_detect.h: the id is the wire
-# contract, the name is what the C side prints.
-CLASSES = ["speech", "shout", "dog", "glass", "alarm", "siren", "gunshot",
-           "vehicle", "knock"]
-
-# AudioSet display names per kilix class.  A group scores as its loudest
-# member, because "Bark" and "Bow-wow" are the same dog and summing them
-# would make a confident dog out of two uncertain ones.
-GROUPS = {
-    "speech": ["Speech", "Child speech, kid speaking", "Conversation",
-               "Narration, monologue"],
-    "shout": ["Shout", "Bellow", "Whoop", "Yell", "Children shouting",
-              "Screaming"],
-    "dog": ["Dog", "Bark", "Yip", "Howl", "Bow-wow", "Growling",
-            "Whimper (dog)"],
-    "glass": ["Glass", "Chink, clink", "Shatter", "Breaking"],
-    "alarm": ["Alarm", "Alarm clock", "Buzzer", "Smoke detector, smoke alarm",
-              "Fire alarm", "Car alarm"],
-    "siren": ["Siren", "Civil defense siren", "Police car (siren)",
-              "Ambulance (siren)", "Fire engine, fire truck (siren)",
-              "Emergency vehicle"],
-    "gunshot": ["Gunshot, gunfire", "Machine gun", "Fusillade",
-                "Artillery fire", "Cap gun"],
-    "vehicle": ["Vehicle", "Car", "Truck", "Bus", "Motorcycle",
-                "Car passing by", "Motor vehicle (road)"],
-    "knock": ["Knock", "Door", "Doorbell", "Ding-dong", "Slam"],
-}
+from kilix_sound_common import CLASSES, GROUPS, threshold, thresholds
 
 MODEL_NAMES = ("yamnet.tflite", "sound.tflite", "sound.onnx")
 
@@ -248,7 +222,18 @@ def load(path, conf):
     return model, mapping
 
 
-def read_wav(path):
+def read_wav(path, resampler="linear"):
+    if resampler == "ffmpeg":
+        import subprocess
+        import numpy as np
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin",
+            "-i", os.fspath(path), "-vn", "-ac", "1", "-ar", str(RATE),
+            "-f", "s16le", "pipe:1"])
+        return np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+    return read_wav_linear(path)
+
+
+def read_wav_linear(path):
     """A wav file as float32 mono at 16 kHz.
 
     `wave` plus numpy rather than audioop, which was removed in Python
@@ -286,11 +271,15 @@ def read_wav(path):
     return samples
 
 
-def command_wav(model, mapping, path, conf):
+def command_wav(model, mapping, path, conf, policy=None, resampler="ffmpeg"):
     """Classify a file a window at a time - how a model gets checked
     against a known sound without waiting for a camera to hear one."""
-    samples = read_wav(path)
+    samples = read_wav(path, resampler)
+    policy = policy or thresholds(None, conf)
     step = RATE
+    if len(samples) < step:
+        print("no complete one-second window", file=sys.stderr)
+        return 1
     heard = {}
     for start in range(0, max(len(samples) - step + 1, 1), step):
         for class_id, score in classify(model, mapping,
@@ -303,7 +292,8 @@ def command_wav(model, mapping, path, conf):
     # Every class, strongest first: "dog 0.44" is the answer to "why did
     # nothing fire", and a filtered list cannot give it.
     for class_id, score in sorted(heard.items(), key=lambda row: -row[1]):
-        mark = "  <- over 0.50" if score >= 0.5 else ""
+        limit = policy[CLASSES[class_id]]
+        mark = f"  <- over {limit:.2f}" if score >= limit else ""
         print(f"{name}: {CLASSES[class_id]:8s} {score:.2f}{mark}")
     return 0
 
@@ -311,13 +301,22 @@ def command_wav(model, mapping, path, conf):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default=None)
-    parser.add_argument("--conf", type=float, default=0.0)
+    parser.add_argument("--conf", type=threshold, default=None)
+    parser.add_argument("--thresholds", default=None, help="class=score file for --wav")
+    parser.add_argument("--resampler", choices=("ffmpeg", "linear"), default="ffmpeg")
+    parser.add_argument("--strict", action="store_true", help="fail instead of returning muted scores")
     parser.add_argument("--list-classes", action="store_true")
     parser.add_argument("--wav", default=None)
     options = parser.parse_args()
 
+    conf = options.conf if options.conf is not None else (0.5 if options.wav else 0.0)
+    if options.thresholds and not options.wav:
+        parser.error("--thresholds applies to --wav; the binary pipe returns raw scores")
+    policy = thresholds(options.thresholds or os.environ.get("KILIX_SOUND_THRESHOLDS"), conf) if options.wav else None
     path = options.model or default_model()
-    model, mapping = load(path, options.conf)
+    model, mapping = load(path, conf)
+    if options.strict and (model is None or build_mapping(model_labels(path))[1]):
+        return 1
 
     if options.list_classes:
         if mapping is None:
@@ -331,7 +330,7 @@ def main():
     if options.wav:
         if model is None:
             return 1
-        return command_wav(model, mapping, options.wav, options.conf)
+        return command_wav(model, mapping, options.wav, conf, policy, options.resampler)
 
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
     while True:
@@ -350,12 +349,14 @@ def main():
                 window = np.frombuffer(b"".join(chunks), dtype="<i2")
                 found = classify(model, mapping,
                                  window.astype("float32") / 32768.0,
-                                 options.conf)
+                                 conf)
             except Exception as problem:              # noqa: BLE001
                 # Reported once and then muted: a model that throws on
                 # every window would write a line per second forever.
                 print(f"kilix-listen-classify: {problem}", file=sys.stderr,
                       flush=True)
+                if options.strict:
+                    return 1
                 model = None
         stdout.write(pack(found))
         stdout.flush()
