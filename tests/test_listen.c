@@ -638,6 +638,61 @@ static bool test_threshold_policy(void)
     return true;
 }
 
+static bool test_malformed_rows_do_not_become_events(void)
+{
+    const struct { const char *class_id; const char *score; } bad[] = {
+        {"nan", ".875"}, {"inf", ".875"}, {"-inf", ".875"},
+        {"1e30", ".875"}, {"-.25", ".875"}, {".25", ".875"},
+        {"8.5", ".875"}, {"9", ".875"},
+        {"2", "nan"}, {"2", "inf"}, {"2", "-inf"},
+        {"2", "-.125"}, {"2", "1.125"}
+    };
+    if (classifier != FAKE) {
+        return true;
+    }
+    CHECK(setenv("FAKE_CLASS_2", "8", 1) == 0);
+    CHECK(setenv("FAKE_SCORE_2", ".75", 1) == 0);
+    for (int mode = 0; mode < 2; mode++) {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ksd_options options;
+            ksd_listener *listener = NULL;
+            ksd_event events[KSD_CLASS_COUNT];
+            size_t count = 0;
+            bool ready = false;
+            const time_t deadline = time(NULL) + 5;
+            CHECK(setenv("FAKE_CLASS", bad[i].class_id, 1) == 0);
+            CHECK(setenv("FAKE_SCORE", bad[i].score, 1) == 0);
+            ksd_options_init(&options);
+            options.argv = FAKE;
+            options.nonblocking = mode != 0;
+            options.log_path = "build/test-malformed-ffmpeg.log";
+            CHECK(ksd_open(&listener, audio_path, &options));
+            while (!ready && time(NULL) < deadline) {
+                ready = ksd_step(listener, events, KSD_CLASS_COUNT, &count);
+                if (!ready) {
+                    struct pollfd waiting[2] = {
+                        {ksd_fd(listener), POLLIN, 0},
+                        {ksd_reply_fd(listener), POLLIN, 0}
+                    };
+                    CHECK(ksd_error(listener) == NULL);
+                    (void)poll(waiting, 2u, 20);
+                }
+            }
+            CHECK(ready && count == 1u);
+            CHECK(events[0].class_id == KSD_KNOCK && events[0].score == .75f);
+            for (int id = 0; id < KSD_CLASS_COUNT; id++) {
+                CHECK(ksd_scores(listener)[id] == (id == KSD_KNOCK ? .75f : 0.0f));
+            }
+            ksd_close(listener);
+        }
+    }
+    CHECK(unsetenv("FAKE_CLASS") == 0);
+    CHECK(unsetenv("FAKE_SCORE") == 0);
+    CHECK(unsetenv("FAKE_CLASS_2") == 0);
+    CHECK(unsetenv("FAKE_SCORE_2") == 0);
+    return true;
+}
+
 static bool test_rejections(void)
 {
     ksd_listener *listener = NULL;
@@ -692,6 +747,8 @@ int main(int argc, char **argv)
         {"a missing classifier is survivable",
          test_a_missing_classifier_is_survivable},
         {"threshold policy", test_threshold_policy},
+        {"malformed rows do not become events",
+         test_malformed_rows_do_not_become_events},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

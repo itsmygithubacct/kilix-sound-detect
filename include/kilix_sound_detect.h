@@ -14,7 +14,9 @@
  * about accelerators.  It pulls audio through ffmpeg, cuts it into
  * windows, hands each window to a command, and reads back the same
  * float32[20][6] reply that every detector plugin in this family
- * produces.  Where inference happens - this machine, a virtualenv, a box
+ * produces. Rows need finite integer class IDs and finite scores in [0,1];
+ * malformed rows are ignored. Where inference happens - this machine,
+ * a virtualenv, a box
  * with a GPU - is therefore a launch detail rather than an architecture.
  *
  * The reference model is YAMNet: Apache-2.0, 4 MB, 16 kHz mono, 521

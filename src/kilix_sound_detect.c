@@ -811,12 +811,20 @@ static bool deliver(ksd_listener *listener, const uint8_t *reply,
         listener->scores[i] = 0.0f;
     }
     for (size_t i = 0u; i < KSD_REPLY_ROWS; i++) {
-        const int class_id = (int)rows[i][0];
+        const float raw_class = rows[i][0];
         const float score = rows[i][1];
+        int class_id;
 
-        if (score <= 0.0f || ksd_label(class_id) == NULL) {
+        /* Validate the wire values before converting a float to an integer.
+         * Malformed IDs must not alias a supported class, and a nonfinite or
+         * out-of-range confidence is not evidence of a sound. */
+        if (!isfinite(raw_class) || raw_class < 0.0f ||
+            raw_class >= (float)KSD_CLASS_COUNT ||
+            truncf(raw_class) != raw_class || !isfinite(score) ||
+            score < 0.0f || score > 1.0f) {
             continue;
         }
+        class_id = (int)raw_class;
         if (score > listener->scores[class_id]) {
             listener->scores[class_id] = score;
         }
