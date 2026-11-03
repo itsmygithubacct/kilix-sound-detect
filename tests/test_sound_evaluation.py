@@ -26,6 +26,8 @@ def fixture():
         frames.append({"start": start + .025, "end": start + 1, "decision_time": start + 1, "scores": values})
     scores = {"schema": "kilix.sound-scores/1", "manifest_sha256": "manifest", "split": "development",
               "control": "deployed", "records": [{"id": "a", "frames": frames}]}
+    scores.update(model={"sha256": "synthetic"}, packages={"runtime": "fixture-1"},
+                  classifier_sha256="fixture", evaluator_sha256="fixture", ffmpeg="fixture", threads=1)
     return data, scores
 
 
@@ -88,6 +90,16 @@ class EvaluationTests(unittest.TestCase):
         scores["records"] = []
         with self.assertRaises(ValueError):
             evaluation.validate_scores(data, scores, "manifest")
+
+    def test_confirmation_refuses_model_or_runtime_drift(self):
+        data, scores = fixture()
+        config = evaluation.calibrate(data, scores, "manifest", "devscores")
+        data["recordings"][0]["split"] = scores["split"] = "confirmation"
+        for name, change in (("packages", {"runtime": "fixture-2"}), ("model", {"sha256": "different"})):
+            altered = copy.deepcopy(scores)
+            altered[name] = change
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                evaluation.evaluate(data, altered, config, "manifest", "config")
 
     def test_confirmation_refuses_new_preprocessing_choice(self):
         data, scores = fixture()

@@ -1,5 +1,6 @@
 """Timestamped sound evaluation with explicit annotation coverage and groups."""
 import argparse
+import copy
 import hashlib
 import importlib.metadata
 import json
@@ -14,6 +15,11 @@ from kilix_sound_runtime import digest, model_identity
 
 SCHEMA = "kilix.sound-evaluation/1"
 CONTROLS = ("deployed", "overlap", "linear", "mean-group")
+IDENTITY_FIELDS = ("model", "packages", "classifier_sha256", "evaluator_sha256", "ffmpeg", "threads")
+
+
+def scorer_identity(scores):
+    return copy.deepcopy({name: scores[name] for name in IDENTITY_FIELDS})
 
 
 def read_json(path):
@@ -256,7 +262,8 @@ def calibrate(data, scores, manifest_sha, scores_sha):
             selected[name] = max(feasible)[2]
             reasons[name] = "development constrained recall; ties prefer lower FAR then higher threshold"
     return {"schema": "kilix.sound-calibration/1", "manifest_sha256": manifest_sha,
-            "development_scores_sha256": scores_sha, "control": "deployed", "thresholds": selected,
+            "development_scores_sha256": scores_sha, "scorer": scorer_identity(scores),
+            "control": "deployed", "thresholds": selected,
             "episode_gap_s": plan["episode_gap_s"], "reasons": reasons, "development_baseline": baseline,
             "development_grid": comparisons, "domain": data["domain"],
             "release_qualified": False, "note": "Confirmation and product-domain qualification are separate requirements."}
@@ -266,6 +273,8 @@ def evaluate(data, scores, config, manifest_sha, config_sha):
     validate_scores(data, scores, manifest_sha)
     if config["schema"] != "kilix.sound-calibration/1" or config["manifest_sha256"] != manifest_sha:
         raise ValueError("configuration is not frozen for this manifest")
+    if scorer_identity(scores) != config["scorer"]:
+        raise ValueError("scorer model, software or decoder identity changed after calibration")
     if scores["split"] == "confirmation" and scores["control"] != config["control"]:
         raise ValueError("confirmation accepts only the single frozen preprocessing choice")
     if set(config["thresholds"]) != set(CLASSES):

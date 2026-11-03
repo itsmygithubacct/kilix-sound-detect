@@ -118,7 +118,9 @@ actually retained; `decision_time` is the end of the request. Scores contain all
 521 outputs and the nine grouped scores. Development-only alternatives are
 `overlap` (0.5 s hop), `linear` (legacy resampling), and `mean-group` (mean of the
 same members). These are explicit controls, not changes to the deployed ontology.
-Confirmation evaluation accepts only the frozen preprocessing choice.
+Confirmation evaluation accepts only the frozen preprocessing choice and the
+same model, package versions, classifier/evaluator files, decoder version and
+thread count recorded in the development configuration.
 
 Above-threshold windows wholly inside reviewed coverage form episodes, merged
 when the gap is at most `episode_gap_s` and the whole merged span is reviewed.
