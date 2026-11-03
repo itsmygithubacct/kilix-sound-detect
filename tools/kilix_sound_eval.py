@@ -115,7 +115,7 @@ def score(path, model, split, control):
         audio = Path(path).resolve().parent / row["audio"]
         if digest(audio) != row["sha256"]:
             raise ValueError("audio hash mismatch")
-        samples = classifier["read_wav"](audio, "linear" if control == "linear" else "ffmpeg")
+        samples = classifier["read_wav"](str(audio), "linear" if control == "linear" else "ffmpeg")
         if abs(len(samples) / 16000 - row["duration_s"]) > 1 / 16000 + 1e-9:
             raise ValueError("declared and decoded durations differ")
         frames = []
