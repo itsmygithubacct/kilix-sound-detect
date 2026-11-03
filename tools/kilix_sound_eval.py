@@ -111,8 +111,10 @@ def score(path, model, split, control):
     tool = Path(__file__).with_name("kilix-listen-classify")
     classifier = runpy.run_path(str(tool))
     engine = classifier["Model"](str(model))
-    mapping, missing = classifier["build_mapping"](classifier["model_labels"](str(model)))
-    if missing or engine.samples != 15600:
+    # Evaluation binds the verified embedded ontology; optional audition
+    # sidecar labels must never silently replace these indices.
+    mapping = {i: identity["groups"][name] for i, name in enumerate(CLASSES)}
+    if engine.samples != 15600:
         raise ValueError("unexpected model mapping or input")
     records = []
     for row in data["recordings"]:
