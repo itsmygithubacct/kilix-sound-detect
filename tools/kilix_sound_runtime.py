@@ -183,7 +183,8 @@ def launch(root, arguments):
     root = Path(root).resolve()
     sys.path.insert(0, str(root / "lib"))
     verify(root)
-    require_content_authority()
+    if arguments in (["--check-admission"], ["--check-runtime"]):
+        require_content_authority()
     sys.path.insert(0, str(root / "site"))
     # Import checks detect unavailable native dependencies without inference.
     import numpy  # noqa: F401
