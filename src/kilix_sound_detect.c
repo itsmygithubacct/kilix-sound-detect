@@ -450,6 +450,209 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 
 static void reap(pid_t child);
 
+/* Read a bounded JSON manifest and recognize only its top-level schema.
+ * Runtime manifests are data, not a substring or a line-oriented format. */
+struct manifest_json {
+    const unsigned char *next;
+    const unsigned char *end;
+    unsigned schema_count;
+    bool schema_match;
+};
+
+static void json_space(struct manifest_json *json)
+{
+    while (json->next < json->end &&
+           (*json->next == ' ' || *json->next == '\t' ||
+            *json->next == '\n' || *json->next == '\r')) json->next++;
+}
+
+static int json_hex(unsigned char byte)
+{
+    if (byte >= '0' && byte <= '9') return (int)(byte - '0');
+    if (byte >= 'a' && byte <= 'f') return (int)(byte - 'a') + 10;
+    if (byte >= 'A' && byte <= 'F') return (int)(byte - 'A') + 10;
+    return -1;
+}
+
+/* Validate a JSON string and optionally compare its decoded ASCII content. */
+static bool json_string(struct manifest_json *json, const char *target, bool *match)
+{
+    size_t offset = 0u;
+    bool equal = target != NULL;
+    if (json->next == json->end || *json->next++ != '"') return false;
+    while (json->next < json->end) {
+        unsigned value = *json->next++;
+        if (value == '"') {
+            if (match != NULL) *match = equal && target[offset] == '\0';
+            return true;
+        }
+        if (value < 0x20u) return false;
+        if (value == '\\') {
+            if (json->next == json->end) return false;
+            value = *json->next++;
+            switch (value) {
+            case '"': case '\\': case '/': break;
+            case 'b': value = '\b'; break;
+            case 'f': value = '\f'; break;
+            case 'n': value = '\n'; break;
+            case 'r': value = '\r'; break;
+            case 't': value = '\t'; break;
+            case 'u':
+                value = 0u;
+                for (unsigned i = 0u; i < 4u; i++) {
+                    int digit;
+                    if (json->next == json->end ||
+                        (digit = json_hex(*json->next++)) < 0) return false;
+                    value = value * 16u + (unsigned)digit;
+                }
+                break;
+            default: return false;
+            }
+        }
+        if (equal) {
+            if (value > 127u || target[offset] == '\0' ||
+                value != (unsigned char)target[offset]) equal = false;
+            else offset++;
+        }
+    }
+    return false;
+}
+
+static bool json_value(struct manifest_json *json, unsigned depth);
+
+static bool json_object(struct manifest_json *json, unsigned depth, bool root)
+{
+    if (depth > 64u || json->next == json->end || *json->next++ != '{') return false;
+    json_space(json);
+    if (json->next < json->end && *json->next == '}') { json->next++; return true; }
+    for (;;) {
+        bool schema = false, value_matches = false;
+        if (!json_string(json, root ? "schema" : NULL, &schema)) return false;
+        json_space(json);
+        if (json->next == json->end || *json->next++ != ':') return false;
+        json_space(json);
+        if (root && schema) {
+            json->schema_count++;
+            if (json->next < json->end && *json->next == '"') {
+                if (!json_string(json, "kilix.sound-runtime/1", &value_matches)) return false;
+                if (value_matches) json->schema_match = true;
+            } else if (!json_value(json, depth + 1u)) return false;
+        } else if (!json_value(json, depth + 1u)) return false;
+        json_space(json);
+        if (json->next == json->end) return false;
+        if (*json->next == '}') { json->next++; return true; }
+        if (*json->next++ != ',') return false;
+        json_space(json);
+    }
+}
+
+static bool json_value(struct manifest_json *json, unsigned depth)
+{
+    const unsigned char *begin;
+    if (depth > 64u || json->next == json->end) return false;
+    if (*json->next == '{') return json_object(json, depth + 1u, false);
+    if (*json->next == '"') return json_string(json, NULL, NULL);
+    if (*json->next == '[') {
+        json->next++;
+        json_space(json);
+        if (json->next < json->end && *json->next == ']') { json->next++; return true; }
+        for (;;) {
+            if (!json_value(json, depth + 1u)) return false;
+            json_space(json);
+            if (json->next == json->end) return false;
+            if (*json->next == ']') { json->next++; return true; }
+            if (*json->next++ != ',') return false;
+            json_space(json);
+        }
+    }
+    for (size_t i = 0u; i < 3u; i++) {
+        static const char *const words[] = {"true", "false", "null"};
+        size_t length = strlen(words[i]);
+        if ((size_t)(json->end - json->next) >= length &&
+            memcmp(json->next, words[i], length) == 0) {
+            json->next += length;
+            return true;
+        }
+    }
+    begin = json->next;
+    if (*json->next == '-') json->next++;
+    if (json->next == json->end) return false;
+    if (*json->next == '0') json->next++;
+    else {
+        if (*json->next < '1' || *json->next > '9') return false;
+        do { json->next++; } while (json->next < json->end &&
+                                     *json->next >= '0' && *json->next <= '9');
+    }
+    if (json->next < json->end && *json->next == '.') {
+        json->next++;
+        if (json->next == json->end || *json->next < '0' || *json->next > '9') return false;
+        do { json->next++; } while (json->next < json->end &&
+                                     *json->next >= '0' && *json->next <= '9');
+    }
+    if (json->next < json->end && (*json->next == 'e' || *json->next == 'E')) {
+        json->next++;
+        if (json->next < json->end && (*json->next == '+' || *json->next == '-')) json->next++;
+        if (json->next == json->end || *json->next < '0' || *json->next > '9') return false;
+        do { json->next++; } while (json->next < json->end &&
+                                     *json->next >= '0' && *json->next <= '9');
+    }
+    return json->next != begin;
+}
+
+/* Return 1 for this runtime, 0 for another valid manifest, -1 if invalid. */
+static int packaged_manifest(const char *path)
+{
+    enum { MAX_MANIFEST = 4 * 1024 * 1024 };
+    struct manifest_json json;
+    FILE *file = fopen(path, "rb");
+    unsigned char *data;
+    long length;
+    bool valid, read_ok;
+    int result;
+    if (file == NULL) return -1;
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        length > MAX_MANIFEST || fseek(file, 0, SEEK_SET) != 0) {
+        (void)fclose(file);
+        return -1;
+    }
+    data = malloc((size_t)length + 1u);
+    if (data == NULL) { (void)fclose(file); return -1; }
+    read_ok = fread(data, 1u, (size_t)length, file) == (size_t)length;
+    if (fclose(file) != 0) read_ok = false;
+    if (!read_ok) {
+        free(data);
+        return -1;
+    }
+    json.next = data; json.end = data + (size_t)length;
+    json.schema_count = 0u; json.schema_match = false;
+    json_space(&json);
+    valid = json_object(&json, 0u, true);
+    json_space(&json);
+    valid = valid && json.next == json.end && json.schema_count <= 1u;
+    result = !valid ? -1 : json.schema_count == 1u && json.schema_match ? 1 : 0;
+    free(data);
+    return result;
+}
+
+/* Match the actual wrapper generated by this packaged runtime. This binds an
+ * unreadable/broken manifest to a known wrapper without rejecting custom tools. */
+static bool known_runtime_wrapper(const char *path)
+{
+    static const char expected[] =
+        "#!/bin/sh\nset -eu\nroot=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\n"
+        "exec \"${KILIX_SOUND_PYTHON:-python3}\" -I -S -B \"$root/lib/kilix_sound_runtime.py\" --launch \"$root\" \"$@\"\n";
+    char data[sizeof(expected)];
+    FILE *file = fopen(path, "rb");
+    size_t read;
+    bool matched;
+    if (file == NULL) return false;
+    read = fread(data, 1u, sizeof(data), file);
+    matched = read == sizeof(expected) - 1u &&
+              memcmp(data, expected, sizeof(expected) - 1u) == 0 && !ferror(file);
+    (void)fclose(file);
+    return matched;
+}
+
 /* Recognize the packaged runtime whose older releases did not enforce the
  * Content receipt. Leave unrelated user-supplied classifiers alone. */
 static bool obsolete_packaged_runtime(const char *command)
@@ -458,7 +661,8 @@ static bool obsolete_packaged_runtime(const char *command)
     const size_t length = strlen(command);
     char path[2048], line[4096];
     FILE *file;
-    bool recognized = false, capable = false;
+    bool capable = false;
+    int recognized;
     size_t root;
 
     if (length < sizeof(suffix) - 1u ||
@@ -466,16 +670,9 @@ static bool obsolete_packaged_runtime(const char *command)
     root = length - (sizeof(suffix) - 1u);
     if (root == 0u || root + sizeof("/lib/kilix_sound_runtime.py") > sizeof(path)) return false;
     (void)snprintf(path, sizeof(path), "%.*s/runtime.json", (int)root, command);
-    file = fopen(path, "r");
-    if (file == NULL) return false;
-    while (fgets(line, sizeof(line), file) != NULL) {
-        if (strstr(line, "\"schema\": \"kilix.sound-runtime/1\"") != NULL) {
-            recognized = true;
-            break;
-        }
-    }
-    (void)fclose(file);
-    if (!recognized) return false;
+    recognized = packaged_manifest(path);
+    if (recognized == 0 || (recognized < 0 && !known_runtime_wrapper(command))) return false;
+    if (recognized < 0) return true;
     (void)snprintf(path, sizeof(path), "%.*s/lib/kilix_sound_runtime.py", (int)root, command);
     file = fopen(path, "r");
     if (file != NULL) {
@@ -559,7 +756,7 @@ bool ksd_open(
             const int log = open(options->classifier_log_path,
                                  O_WRONLY | O_CREAT | O_APPEND, 0600);
             if (log >= 0) {
-                (void)dprintf(log, "kilix-sound-detect: outdated YAMNet runtime; run kilix yamnet install\n");
+                (void)dprintf(log, "kilix-sound-detect: outdated or invalid YAMNet runtime; run kilix yamnet install\n");
                 (void)close(log);
             }
         }

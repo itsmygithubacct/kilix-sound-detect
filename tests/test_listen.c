@@ -608,6 +608,13 @@ static bool test_old_packaged_runtime_is_refused(void)
 {
     const char *const argv[] = {"build/test-old-runtime/bin/kilix-listen-classify", NULL};
     const char *const log_path = "build/test-old-runtime.log";
+    const char *const manifests[] = {
+        "{\"schema\": \"kilix.sound-runtime/1\"}\n",
+        "{\"schema\":\"kilix.sound-runtime/1\"}",
+        "{\"schema\"  : \t\"kilix.sound-runtime/1\"}",
+        "{\"sch\\u0065ma\":\"kilix.sound-runtime\\/1\"}",
+        "{\"nested\":{\"schema\":\"other\"},\"schema\":\"kilix.sound-runtime/1\"}"
+    };
     ksd_listener *listener = NULL;
     ksd_options options;
     FILE *file;
@@ -616,10 +623,6 @@ static bool test_old_packaged_runtime_is_refused(void)
     (void)mkdir("build/test-old-runtime", 0700);
     (void)mkdir("build/test-old-runtime/bin", 0700);
     (void)mkdir("build/test-old-runtime/lib", 0700);
-    file = fopen("build/test-old-runtime/runtime.json", "w");
-    CHECK(file != NULL);
-    CHECK(fputs("{\"schema\": \"kilix.sound-runtime/1\"}\n", file) >= 0);
-    CHECK(fclose(file) == 0);
     file = fopen("build/test-old-runtime/lib/kilix_sound_runtime.py", "w");
     CHECK(file != NULL);
     CHECK(fputs("# old runtime\n", file) >= 0);
@@ -634,13 +637,32 @@ static bool test_old_packaged_runtime_is_refused(void)
     options.argv = argv;
     options.log_path = "build/test-listen-ffmpeg.log";
     options.classifier_log_path = log_path;
-    CHECK(!ksd_open(&listener, audio_path, &options));
-    CHECK(listener == NULL);
+    for (size_t i = 0u; i < sizeof(manifests) / sizeof(manifests[0]); i++) {
+        file = fopen("build/test-old-runtime/runtime.json", "w");
+        CHECK(file != NULL);
+        CHECK(fputs(manifests[i], file) >= 0);
+        CHECK(fclose(file) == 0);
+        CHECK(!ksd_open(&listener, audio_path, &options));
+        CHECK(listener == NULL);
+    }
     file = fopen(log_path, "r");
     CHECK(file != NULL);
     CHECK(fgets(line, sizeof(line), file) != NULL);
     CHECK(fclose(file) == 0);
     CHECK(strstr(line, "kilix yamnet install") != NULL);
+    /* A different top-level schema is a custom classifier, even if a nested
+     * object happens to mention our packaged runtime schema. */
+    file = fopen("build/test-old-runtime/runtime.json", "w");
+    CHECK(file != NULL);
+    CHECK(fputs("{\"schema\":\"custom/1\",\"nested\":{\"schema\":\"kilix.sound-runtime/1\"}}", file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(ksd_open(&listener, audio_path, &options));
+    ksd_close(listener);
+    listener = NULL;
+    file = fopen("build/test-old-runtime/runtime.json", "w");
+    CHECK(file != NULL);
+    CHECK(fputs(manifests[1], file) >= 0);
+    CHECK(fclose(file) == 0);
     file = fopen("build/test-old-runtime/lib/kilix_sound_runtime.py", "w");
     CHECK(file != NULL);
     CHECK(fputs("print(\"kilix.sound-runtime/content-v1\")\n", file) >= 0);
