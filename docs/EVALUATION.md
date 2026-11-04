@@ -6,6 +6,10 @@ packages. `--wheelhouse DIR` permits offline assembly from saved wheels.
 `bin/kilix-listen-classify --check-runtime` checks the file manifest, model hash,
 embedded labels, package identities, and Python ABI without running inference.
 The manifest is an integrity record, not a catalog admission or license receipt.
+Every packaged invocation also verifies the installed model and its existing
+licence receipt through the selected Kilix Content authority. The authority is
+located via `KILIX_HOME` or `kilix` on PATH; a missing authority is an error.
+Standalone scoring of the pinned YAMNet model uses the same Content check.
 Use the existing model acquisition/agreement path before assembly. The bundle
 carries the selected catalog's Apache model license text and AudioSet ontology
 advisory, and preserves any existing acquisition provenance beside the model.

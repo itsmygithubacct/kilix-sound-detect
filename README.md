@@ -14,7 +14,9 @@ camera or a recording and watch a sound model think.
 git submodule update --init --recursive
 make && make test
 
-kilix-listen model                  # fetch YAMNet, verified by hash
+kilix models install yamnet         # verify/install the catalog asset and agreement
+kilix yamnet install                # install the checked classifier runtime
+kilix-listen model                  # optionally copy the verified asset for standalone use
 kilix-listen listen mic             # the live view
 kilix-listen scan recording.wav     # the same as text
 ```
@@ -77,9 +79,11 @@ watches a camera, to buy accuracy measured on audio these cameras cannot send.
 [`docs/SOUND-MODEL.md`](docs/SOUND-MODEL.md) is the whole argument, the
 licences, and what it actually does on the 8 kHz audio real cameras carry.
 
-The weights are **fetched by hash, never vendored**. `kilix-listen model`
-checks the sha256 before installing anything and writes a provenance file
-saying where it came from and under what licence.
+The weights are never vendored in this source tree. Kilix Content installs
+and verifies the catalog model and its licence agreement. `kilix-listen model`
+can copy that verified asset into the standalone sound-model directory, check
+its sha256 and write a provenance file. `--check` checks the local file only;
+it is not a licence or runtime readiness check.
 
 ## Ground truth
 
@@ -110,7 +114,7 @@ kilix-listen play <file>           # play it, and say what the model heard
 kilix-listen audition <file>...    # play each one and record yes/no
 kilix-listen label <file> yes|no|unclear
 kilix-listen report                # what the labels add up to
-kilix-listen model [--check]       # fetch the model, or verify it
+kilix-listen model [--check]       # copy the catalog model, or check its local hash
 kilix-listen classes               # the nine, and what they are for
 kilix-listen --selftest            # check an installed build
 ```
@@ -157,13 +161,11 @@ both vendored and pinned. At runtime: the `ffmpeg` binary, a Python with a
 TFLite or ONNX runtime for the bundled classifier, and any of `paplay`,
 `ffplay` or `aplay` if you want to hear a clip.
 
-```sh
-uv venv ~/.local/gpu_terminal/kilix-sound-detect/venv
-uv pip install --python ~/.local/gpu_terminal/kilix-sound-detect/venv \
-   ai-edge-litert numpy
-```
-
-`python3 -m venv` and `pip` do the same job if uv is not around.
+The supported YAMNet setup is `kilix models install yamnet` followed by
+`kilix yamnet install`. If the default bundle already installed the model and
+its policy receipt, the second command reuses it. The runtime uses pinned
+packages and requires a compatible system Python; see
+[the evaluation guide](docs/EVALUATION.md).
 
 ## Files
 

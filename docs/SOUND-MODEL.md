@@ -66,8 +66,8 @@ TensorFlow Model Garden.
 
 - **Licence: Apache-2.0.** The Kaggle model `google/yamnet` reports
   `licenseName: "Apache 2.0"` for its TFLite instance. The class *names* come
-  from the AudioSet ontology (Gemmeke et al., ICASSP 2017), which is CC BY 4.0
-  — so the attribution is recorded in the provenance file the fetcher writes.
+  from the AudioSet ontology (Gemmeke et al., ICASSP 2017), which is CC BY-SA 4.0
+  — the attribution is recorded in the provenance file the fetcher writes.
 - **Input: 15600 samples of 16 kHz mono**, 0.975 s. `ksd_step()` sends a
   16000-sample window and the classifier passes the newest 15600 of it. No
   resampling, no buffering, no second rate to keep in step.
@@ -82,7 +82,8 @@ accuracy the cameras cannot feed is not accuracy.
 ### Not vendored
 
 The weights are not in this repository and will not be. `kilix-sound-fetch-model`
-pins the URL and the sha256, checks the hash **before** installing, and writes
+pins the URL and the sha256, copies the existing verified Content asset only after
+checking its licence receipt, checks the hash **before** installing, and writes
 a provenance file beside the model saying where it came from and under what
 licence. A model that is not the model this was written against is worse than
 no model: it answers confidently in an ontology nobody checked.
@@ -202,29 +203,19 @@ tuning.
 
 ## Running it
 
-The core links no ML runtime — the listener is a subprocess, which is the whole
-point. It needs a Python with a TFLite runtime in it:
+The core links no ML runtime. Set up the catalog model and the pinned runtime:
 
 ```sh
-uv venv ~/.local/gpu_terminal/kilix-sound-detect/venv
-uv pip install --python ~/.local/gpu_terminal/kilix-sound-detect/venv \
-   ai-edge-litert numpy
-kilix-listen model               # verifies the sha256 and writes provenance
-```
-
-`python3 -m venv` and `pip` do the same job; uv is only faster, and both
-leave an ordinary virtualenv behind that either can maintain.
-
-Then say which Python to use. `KILIX_SOUND_CLASSIFIER` is the one place that
-says where inference runs, and it is deliberately an environment variable
-rather than a per-caller setting: everything on a host reaches the models the
-same way.
-
-```sh
-export KILIX_SOUND_CLASSIFIER="$HOME/.local/gpu_terminal/kilix-sound-detect/venv/bin/python \
-                               /usr/local/bin/kilix-listen-classify"
+kilix models install yamnet    # omit if the default asset is already verified
+kilix yamnet install
 kilix-listen listen mic
 ```
+
+The installer records a single executable wrapper in `KILIX_SOUND_CLASSIFIER`.
+The wrapper verifies the model and its existing Content licence receipt before
+starting. `kilix-listen model` can also copy the verified asset into the legacy
+standalone sound-model home; `kilix-listen model --check` checks that local
+file's hash only.
 
 `onnxruntime` works too — pass a `.onnx` as `--model` and the listener takes
 that path instead. The label list then has to come from a sibling

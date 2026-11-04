@@ -143,14 +143,54 @@ exec "${KILIX_SOUND_PYTHON:-python3}" -I -S -B "$root/lib/kilix_sound_runtime.py
             shutil.rmtree(stage)
 
 
+
+def require_content_authority():
+    """Use the host's read-only receipt and installed-asset verification."""
+    host = os.environ.get("KILIX_HOME")
+    launcher = str(Path(host) / "kilix") if host else shutil.which("kilix")
+    if host and not os.path.isabs(host):
+        raise ValueError("KILIX_HOME must be an absolute directory")
+    if not launcher:
+        raise ValueError("Kilix Content authority unavailable; start from Kilix or set KILIX_HOME")
+    try:
+        result = subprocess.run([launcher, "models", "verify", "yamnet"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as problem:
+        raise ValueError("YAMNet Content verification could not run") from problem
+    if result.returncode:
+        raise ValueError("YAMNet needs a verified catalog asset and covering licence receipt; "
+                         "run kilix models install yamnet")
+    return launcher
+
+
+def content_model():
+    """Resolve only the already verified Content asset; never create a receipt."""
+    launcher = require_content_authority()
+    try:
+        result = subprocess.run([launcher, "models", "show", "yamnet"], check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=30)
+        root = Path(json.loads(result.stdout)["root"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as problem:
+        raise ValueError("cannot resolve the verified YAMNet Content asset") from problem
+    if not root.is_absolute():
+        raise ValueError("Content returned a relative asset root")
+    return root / "assets/yamnet/yamnet.tflite"
+
+
 def launch(root, arguments):
     root = Path(root).resolve()
     sys.path.insert(0, str(root / "lib"))
     verify(root)
+    require_content_authority()
     sys.path.insert(0, str(root / "site"))
     # Import checks detect unavailable native dependencies without inference.
     import numpy  # noqa: F401
     from ai_edge_litert.interpreter import Interpreter  # noqa: F401
+    if arguments == ["--check-admission"]:
+        print("kilix.sound-runtime/content-v1")
+        return 0
     if arguments == ["--check-runtime"]:
         print(json.dumps({"runtime_manifest_sha256": digest(root / MANIFEST),
                           "model_sha256": MODEL_SHA, "state": "verified"}))

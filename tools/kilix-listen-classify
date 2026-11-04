@@ -192,10 +192,16 @@ def load(path, conf):
     sight-only and keeps recording.
     """
     if not path:
-        print("kilix-listen-classify: no model; run kilix-sound-fetch-model",
+        print("kilix-listen-classify: no model; run kilix models install yamnet, then kilix yamnet install",
               file=sys.stderr, flush=True)
         return None, None
     try:
+        # The pinned model is a Content asset even when reached through this
+        # standalone fallback. Custom models keep their existing handling.
+        if not path.endswith(".onnx") and os.path.getsize(path) == 4126810:
+            from kilix_sound_runtime import MODEL_SHA, digest, require_content_authority
+            if digest(path) == MODEL_SHA:
+                require_content_authority()
         model = Model(path)
     except Exception as problem:                      # noqa: BLE001
         print(f"kilix-listen-classify: {path}: {problem}", file=sys.stderr,

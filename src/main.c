@@ -37,7 +37,7 @@ static int usage(FILE *stream)
         "  label <file> <yes|no|unclear> [--class NAME] [--score S]\n"
         "                          record a judgement without playing\n"
         "  report                  what the labels add up to\n"
-        "  model [--check]         fetch the model, or verify it\n"
+        "  model [--check]         copy the verified catalog model, or check its hash\n"
         "  classes                 the nine, and what they are for\n"
         "  --selftest              check this build end to end\n"
         "\n"

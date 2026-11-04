@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from kilix_sound_common import CLASSES, threshold
-from kilix_sound_runtime import digest, model_identity
+from kilix_sound_runtime import digest, model_identity, require_content_authority
 
 SCHEMA = "kilix.sound-evaluation/1"
 CONTROLS = ("deployed", "overlap", "linear", "mean-group")
@@ -108,6 +108,7 @@ def manifest(path):
 def score(path, model, split, control):
     data = manifest(path)
     identity = model_identity(model)
+    require_content_authority()
     tool = Path(__file__).with_name("kilix-listen-classify")
     classifier = runpy.run_path(str(tool))
     engine = classifier["Model"](str(model))

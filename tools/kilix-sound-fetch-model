@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Fetch the sound-event model, pinned by hash.
+"""Copy the verified sound-event model, pinned by hash.
 
 The weights are not in this repository and will not be: they are 4 MB of
 someone else's Apache-2.0 artefact, and vendoring them means shipping a
-copy that can drift from the one it claims to be.  Instead the exact URL
-and its sha256 are pinned here, and what lands on disk is checked against
-the hash before anything is allowed to use it.
+copy that can drift from the one it claims to be.  The exact URL and its sha256 are pinned
+here. Model acquisition and agreement are managed by Kilix Content; this
+tool can copy an already verified Content asset into the sound model home.
 
-A provenance file is written beside the model recording where it came
-from, when, and under what licence.  That file is the answer to "what is
+A provenance file is written beside the model recording its source and licence.  That file is the answer to "what is
 this thing and may we use it", asked six months later by someone who was
 not here.
 
-  kilix-sound-fetch-model            fetch what is missing
+  kilix-sound-fetch-model            copy a verified Content asset if missing
   kilix-sound-fetch-model --check    verify what is already there
   kilix-sound-fetch-model --print    show the pins and where they go
 """
@@ -22,7 +21,6 @@ import os
 import shutil
 import sys
 import tempfile
-import urllib.request
 
 MODELS = {
     "sound": {
@@ -38,7 +36,8 @@ MODELS = {
                    "TensorFlow Model Garden and redistributed on Google's "
                    "mediapipe-models bucket)",
         "attribution": "Class names come from the AudioSet ontology "
-                       "(Gemmeke et al., ICASSP 2017), CC BY 4.0.",
+                       "(Gemmeke et al., ICASSP 2017), CC BY-SA 4.0; "
+                       "https://github.com/audioset/ontology",
     },
 }
 
@@ -68,11 +67,17 @@ def provenance(model, path, url):
         f"sha256: {model['sha256']}\n"
         f"licence: {model['licence']}\n"
         f"attribution: {model['attribution']}\n"
-        f"fetched-by: kilix-sound-fetch-model into {path}\n"
+        f"acquisition: verified kilix-content asset; copy target {path}\n"
     )
 
 
 def fetch(name, model, directory, force):
+    from kilix_sound_runtime import content_model, require_content_authority
+    try:
+        source_path = content_model()
+    except (ValueError, OSError) as problem:
+        print(f"{name}: {problem}", file=sys.stderr)
+        return 1
     path = os.path.join(directory, model["file"])
     if os.path.exists(path) and not force:
         actual = digest(path)
@@ -88,8 +93,8 @@ def fetch(name, model, directory, force):
     handle, temporary = tempfile.mkstemp(dir=directory, suffix=".part")
     os.close(handle)
     try:
-        print(f"{name}: fetching {model['url']}")
-        with urllib.request.urlopen(model["url"], timeout=120) as source, \
+        print(f"{name}: copying the verified Content asset")
+        with open(source_path, "rb") as source, \
                 open(temporary, "wb") as sink:
             shutil.copyfileobj(source, sink)
         actual = digest(temporary)
@@ -97,13 +102,14 @@ def fetch(name, model, directory, force):
             # Hash first, install second.  A model that is not the model
             # this was written against is worse than no model: it answers
             # confidently in an ontology nobody checked.
-            print(f"{name}: downloaded sha256 {actual}, expected "
+            print(f"{name}: copied sha256 {actual}, expected "
                   f"{model['sha256']}; not installing", file=sys.stderr)
             return 1
+        require_content_authority()
         os.chmod(temporary, 0o600)
         os.replace(temporary, path)
         temporary = None
-    except OSError as problem:
+    except (OSError, ValueError) as problem:
         print(f"{name}: {problem}", file=sys.stderr)
         return 1
     finally:
