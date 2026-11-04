@@ -450,6 +450,46 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 
 static void reap(pid_t child);
 
+/* Recognize the packaged runtime whose older releases did not enforce the
+ * Content receipt. Leave unrelated user-supplied classifiers alone. */
+static bool obsolete_packaged_runtime(const char *command)
+{
+    static const char suffix[] = "/bin/kilix-listen-classify";
+    const size_t length = strlen(command);
+    char path[2048], line[4096];
+    FILE *file;
+    bool recognized = false, capable = false;
+    size_t root;
+
+    if (length < sizeof(suffix) - 1u ||
+        strcmp(command + length - (sizeof(suffix) - 1u), suffix) != 0) return false;
+    root = length - (sizeof(suffix) - 1u);
+    if (root == 0u || root + sizeof("/lib/kilix_sound_runtime.py") > sizeof(path)) return false;
+    (void)snprintf(path, sizeof(path), "%.*s/runtime.json", (int)root, command);
+    file = fopen(path, "r");
+    if (file == NULL) return false;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (strstr(line, "\"schema\": \"kilix.sound-runtime/1\"") != NULL) {
+            recognized = true;
+            break;
+        }
+    }
+    (void)fclose(file);
+    if (!recognized) return false;
+    (void)snprintf(path, sizeof(path), "%.*s/lib/kilix_sound_runtime.py", (int)root, command);
+    file = fopen(path, "r");
+    if (file != NULL) {
+        while (fgets(line, sizeof(line), file) != NULL) {
+            if (strstr(line, "print(\"kilix.sound-runtime/content-v1\")") != NULL) {
+                capable = true;
+                break;
+            }
+        }
+        (void)fclose(file);
+    }
+    return !capable;
+}
+
 bool ksd_open(
     ksd_listener **out, const char *source, const ksd_options *options)
 {
@@ -513,6 +553,18 @@ bool ksd_open(
             free(listener);
             return false;
         }
+    }
+    if (obsolete_packaged_runtime(chosen[0])) {
+        if (options->classifier_log_path != NULL) {
+            const int log = open(options->classifier_log_path,
+                                 O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (log >= 0) {
+                (void)dprintf(log, "kilix-sound-detect: outdated YAMNet runtime; run kilix yamnet install\n");
+                (void)close(log);
+            }
+        }
+        free(listener);
+        return false;
     }
     if (!pipe_cloexec(to_child)) {
         free(listener);

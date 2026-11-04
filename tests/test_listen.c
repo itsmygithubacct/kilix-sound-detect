@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -603,6 +604,52 @@ static bool test_a_missing_classifier_is_survivable(void)
     return true;
 }
 
+static bool test_old_packaged_runtime_is_refused(void)
+{
+    const char *const argv[] = {"build/test-old-runtime/bin/kilix-listen-classify", NULL};
+    const char *const log_path = "build/test-old-runtime.log";
+    ksd_listener *listener = NULL;
+    ksd_options options;
+    FILE *file;
+    char line[512];
+
+    (void)mkdir("build/test-old-runtime", 0700);
+    (void)mkdir("build/test-old-runtime/bin", 0700);
+    (void)mkdir("build/test-old-runtime/lib", 0700);
+    file = fopen("build/test-old-runtime/runtime.json", "w");
+    CHECK(file != NULL);
+    CHECK(fputs("{\"schema\": \"kilix.sound-runtime/1\"}\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    file = fopen("build/test-old-runtime/lib/kilix_sound_runtime.py", "w");
+    CHECK(file != NULL);
+    CHECK(fputs("# old runtime\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    file = fopen(argv[0], "w");
+    CHECK(file != NULL);
+    CHECK(fputs("#!/bin/sh\nexec python3 tests/fake_classify.py\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(chmod(argv[0], 0700) == 0);
+    (void)remove(log_path);
+    ksd_options_init(&options);
+    options.argv = argv;
+    options.log_path = "build/test-listen-ffmpeg.log";
+    options.classifier_log_path = log_path;
+    CHECK(!ksd_open(&listener, audio_path, &options));
+    CHECK(listener == NULL);
+    file = fopen(log_path, "r");
+    CHECK(file != NULL);
+    CHECK(fgets(line, sizeof(line), file) != NULL);
+    CHECK(fclose(file) == 0);
+    CHECK(strstr(line, "kilix yamnet install") != NULL);
+    file = fopen("build/test-old-runtime/lib/kilix_sound_runtime.py", "w");
+    CHECK(file != NULL);
+    CHECK(fputs("print(\"kilix.sound-runtime/content-v1\")\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(ksd_open(&listener, audio_path, &options));
+    ksd_close(listener);
+    return true;
+}
+
 static bool test_threshold_policy(void)
 {
     const char *path = "build/test-thresholds.conf";
@@ -746,6 +793,7 @@ int main(int argc, char **argv)
          test_a_no_wait_step_never_blocks_on_a_wedged_classifier},
         {"a missing classifier is survivable",
          test_a_missing_classifier_is_survivable},
+        {"old packaged runtime is refused", test_old_packaged_runtime_is_refused},
         {"threshold policy", test_threshold_policy},
         {"malformed rows do not become events",
          test_malformed_rows_do_not_become_events},
