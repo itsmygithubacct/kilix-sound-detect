@@ -10,8 +10,10 @@ from the Kilix content catalog. Kilix builds the classifier's runtime with
 `kilix yamnet install`, from commit `a492176c` on the
 `work/0.2.3-rc5-catalog-pins` branch, which adds verification of the YAMNet
 model through the Kilix Content licence receipt; this README describes `main`.
-The YAMNet weights are the Kilix Content asset `yamnet` and download on first
-use; they are never vendored or shipped in the ISO.
+The YAMNet weights are the Kilix Content asset `yamnet` and are never vendored
+here. The Plebian-OS 0.2.3 ISO carries them in its offline default model
+bundle, which first boot installs into the Kilix Content store; elsewhere
+`kilix models install yamnet` downloads them on first use.
 
 A camera that can only see is half a camera. Glass at three in the morning, a
 dog, a shout, a smoke alarm — none of them move a single pixel, and anything
