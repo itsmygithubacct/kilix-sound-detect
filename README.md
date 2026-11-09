@@ -2,6 +2,17 @@
 
 Sound events, for programs that already watch something.
 
+**Status:** not installed with Plebian-OS on its own. It is built into
+[kilix-object-detect](https://github.com/itsmygithubacct/kilix-object-detect#readme)
+and [kilix-nvr](https://github.com/itsmygithubacct/kilix-nvr#readme) as the git
+submodule `third_party/kilix-sound-detect`, and those apps install on demand
+from the Kilix content catalog. Kilix builds the classifier's runtime with
+`kilix yamnet install`, from commit `a492176c` on the
+`work/0.2.3-rc5-catalog-pins` branch, which adds verification of the YAMNet
+model through the Kilix Content licence receipt; this README describes `main`.
+The YAMNet weights are the Kilix Content asset `yamnet` and download on first
+use; they are never vendored or shipped in the ISO.
+
 A camera that can only see is half a camera. Glass at three in the morning, a
 dog, a shout, a smoke alarm — none of them move a single pixel, and anything
 gated entirely on motion is deaf to all of it.
@@ -36,71 +47,6 @@ almost none of them are a reason to look at a recording. The ids are the wire
 contract; the classifier maps its own ontology onto them, so swapping the model
 changes nothing on the C side.
 
-## Design
-
-**The model is a subprocess.** The library links no ML runtime and knows
-nothing about accelerators. It pulls audio through `ffmpeg`, cuts it into
-one-second windows, hands each window to a command, and reads back a
-`float32[20][6]` reply — the same 480-byte contract the object detectors in
-this family use, so one reader handles both. Where inference happens — this
-machine, a virtualenv, a box with a GPU over `ssh` — is a launch detail:
-
-```sh
-export KILIX_SOUND_CLASSIFIER="$HOME/.venvs/audio/bin/python \
-                               /usr/local/bin/kilix-listen-classify"
-```
-
-**A fixed window is what makes the pipe self-framing.** A fixed-size request
-and a fixed-size reply need no parser, no delimiters and no library — the same
-reason the rest of this family talks to `ffmpeg` the way it does.
-
-**The threshold belongs to the caller.** The classifier reports every class it
-knows, thresholded or not, because a meter wants the quiet ones: a bar sitting
-at 0.4 tells you the model nearly said something, which a list of events
-cannot. Two places deciding what counts is one place too many.
-
-**Anything ffmpeg can open is a source.** A file, an `rtsp://` camera, or `mic`
-for this machine's default input. That is not a convenience — it is what makes
-the whole path testable without hardware, and the test suite uses it.
-
-**A URL is never printed.** RTSP urls carry `user:password@`, so everything
-that would show one goes through `ksd_redact()` first, and the tests check it.
-
-## The model
-
-**YAMNet**: Apache-2.0, 4 MB, 16 kHz mono, 521 AudioSet classes mapped down to
-the nine above, **3.5 ms per second of audio** on one core.
-
-It is the least accurate of the five candidates and still the right one — the
-others are PyTorch checkpoints, and torch is a gigabyte on every host that
-watches a camera, to buy accuracy measured on audio these cameras cannot send.
-[`docs/SOUND-MODEL.md`](docs/SOUND-MODEL.md) is the whole argument, the
-licences, and what it actually does on the 8 kHz audio real cameras carry.
-
-The weights are **fetched by hash, never vendored**. `kilix-listen model`
-checks the sha256 before installing anything and writes a provenance file
-saying where it came from and under what licence.
-
-## Ground truth
-
-A model's confidence is not evidence until somebody has listened to the thing
-it was confident about — and that only ever happens if it takes one keypress.
-
-```sh
-kilix-listen audition clips/*.wav      # plays each one, asks, writes it down
-kilix-listen report
-```
-
-```
-CLASS      YES    NO  UNCLEAR PRECISION
-speech       2     0        1 100% of 2
-dog          1     0        0 100% of 1
-```
-
-The label file is append-only and is the only thing here that cannot be
-regenerated: a model can be refetched and a recording re-scanned, but nobody is
-going to listen to four hundred clips twice.
-
 ## Commands
 
 ```sh
@@ -119,40 +65,45 @@ kilix-listen --selftest            # check an installed build
 looking at it cannot be judged on a build server, in a test, or by anything
 that has no such terminal.
 
-## Using the library
+## The model
 
-```c
-#include <kilix_sound_detect.h>
+**YAMNet**: Apache-2.0, 4 MB, 16 kHz mono, 521 AudioSet classes mapped down to
+the nine above, **3.5 ms per second of audio** on one core.
 
-ksd_options options;
-ksd_listener *listener = NULL;
-ksd_event heard[KSD_CLASS_COUNT];
-size_t count = 0u;
+It is the least accurate of the five candidates and still the right one — the
+others are PyTorch checkpoints, and torch is a gigabyte on every host that
+watches a camera, to buy accuracy measured on audio these cameras cannot send.
+[`docs/SOUND-MODEL.md`](docs/SOUND-MODEL.md) is the whole argument, the
+licences, and what it actually does on the 8 kHz audio real cameras carry.
 
-ksd_options_init(&options);
-options.min_score = 0.5f;
-if (!ksd_open(&listener, "rtsp://camera/stream", &options)) {
-    return;   /* carry on deaf: this is a degradation, not a fault */
-}
-while (running) {
-    if (ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
-        for (size_t i = 0u; i < count; i++) {
-            printf("%s %.2f\n", ksd_label(heard[i].class_id),
-                   heard[i].score);
-        }
-    }
-}
-ksd_close(listener);
+The weights are **fetched by hash, never vendored**. `kilix-listen model`
+checks the sha256 before installing anything and writes a provenance file
+saying where it came from and under what licence.
+
+## How it works
+
+```
+source: file | rtsp:// camera | mic
+   |  ffmpeg -> 16 kHz mono s16le, one-second windows
+   v
+libkilix-sound-detect  --- window --->  classifier subprocess
+                       <-- 480 bytes --  (KILIX_SOUND_CLASSIFIER, e.g. YAMNet)
+   |  nine allowlisted classes with scores; the caller applies its threshold
+   v
+kilix-listen live view / scan lines / kilix-look --listen / kilix-nvr events
 ```
 
-`ksd_step()` returning false is ordinary — a second of audio takes a second —
-and `ksd_error()` is what distinguishes "not yet" from "the source ended".
+The library links no ML runtime: the classifier is a command that reads one
+window and writes a fixed `float32[20][6]` reply, the same contract the object
+detectors use. Any URL is passed through `ksd_redact()` before it is shown.
+The reasoning behind each choice is in [docs/design.md](docs/design.md); the
+model comparison is in [docs/SOUND-MODEL.md](docs/SOUND-MODEL.md).
 
 ## Dependencies
 
 A C11 compiler and POSIX for the library; the command adds
-[`soft-raster`](https://github.com/itsmygithubacct/soft-raster) and
-[`kitty-terminal-session`](https://github.com/itsmygithubacct/kitty-terminal-session),
+[`soft-raster`](https://github.com/itsmygithubacct/soft-raster#readme) and
+[`kitty-terminal-session`](https://github.com/itsmygithubacct/kitty-terminal-session#readme),
 both vendored and pinned. At runtime: the `ffmpeg` binary, a Python with a
 TFLite or ONNX runtime for the bundled classifier, and any of `paplay`,
 `ffplay` or `aplay` if you want to hear a clip.
@@ -170,6 +121,40 @@ uv pip install --python ~/.local/gpu_terminal/kilix-sound-detect/venv \
 Everything it writes lives under `~/.local/gpu_terminal/kilix-sound-detect/` —
 the model, the labels, the logs — created 0700, because what a microphone heard
 is nobody else's. `KILIX_SOUND_HOME` overrides it.
+
+## Documentation
+
+- [docs/design.md](docs/design.md): the subprocess model, self-framing pipe,
+  caller-owned threshold, sources, URL redaction, and ground-truth labelling.
+- [docs/library.md](docs/library.md): using the C library.
+- [docs/SOUND-MODEL.md](docs/SOUND-MODEL.md): which model, why, its licence,
+  and what it does on 8 kHz camera audio.
+
+## Related repositories
+
+- [kilix-object-detect](https://github.com/itsmygithubacct/kilix-object-detect#readme):
+  `kilix-look`, which listens alongside detection.
+- [kilix-nvr](https://github.com/itsmygithubacct/kilix-nvr#readme): records
+  sound events from cameras.
+- [kilix-motion-detect](https://github.com/itsmygithubacct/kilix-motion-detect#readme)
+  and [kilix-yolox](https://github.com/itsmygithubacct/kilix-yolox#readme): the
+  visual side of the same pipeline.
+- [soft-raster](https://github.com/itsmygithubacct/soft-raster#readme) and
+  [kitty-terminal-session](https://github.com/itsmygithubacct/kitty-terminal-session#readme):
+  the drawing and terminal libraries `kilix-listen` uses.
+- [kilix](https://github.com/itsmygithubacct/kilix#readme): `kilix yamnet`,
+  which builds the classifier runtime.
+
+## Part of Plebian-OS
+
+kilix-sound-detect is one of the repositories behind
+[Plebian-OS](https://github.com/itsmygithubacct/plebian-os#readme), a Debian
+install whose desktop is [Kilix](https://github.com/itsmygithubacct/kilix#readme)
+running the [Kilix 95](https://github.com/itsmygithubacct/kilix-95#readme)
+desktop through [Pleb](https://github.com/itsmygithubacct/pleb#readme).
+It ships inside the camera apps as a submodule, and Kilix builds its
+classifier runtime on demand. The map of every repository and how it ships is
+on the [components page](https://github.com/itsmygithubacct/plebian-os/blob/main/docs/components.md).
 
 ## License
 
