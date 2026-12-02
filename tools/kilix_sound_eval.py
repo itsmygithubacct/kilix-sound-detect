@@ -2,6 +2,7 @@
 import argparse
 import copy
 import hashlib
+import heapq
 import importlib.metadata
 import json
 import math
@@ -229,19 +230,33 @@ def overlaps(a, b):
     return a[0] < b[1] and b[0] < a[1]
 
 
+def alarm_counts(predicted, actual):
+    """Maximum one-to-one hits and background alarms for disjoint truth."""
+    predicted = sorted(predicted)
+    actual = sorted(actual)
+    ends = []
+    index = hits = 0
+    for start, end in actual:
+        while index < len(predicted) and predicted[index][0] < end:
+            heapq.heappush(ends, predicted[index][1])
+            index += 1
+        while ends and ends[0] <= start:
+            heapq.heappop(ends)
+        if ends:
+            heapq.heappop(ends)
+            hits += 1
+
+    index = false = 0
+    for start, end in predicted:
+        while index < len(actual) and actual[index][1] <= start:
+            index += 1
+        if index == len(actual) or actual[index][0] >= end:
+            false += 1
+    return hits, false
+
+
 def matched(predicted, actual):
-    # Maximum one-to-one matching: one alarm cannot recall multiple events.
-    owners = {}
-    def assign(index, visited):
-        for other, event in enumerate(actual):
-            if other in visited or not overlaps(predicted[index], event):
-                continue
-            visited.add(other)
-            if other not in owners or assign(owners[other], visited):
-                owners[other] = index
-                return True
-        return False
-    return sum(assign(index, set()) for index in range(len(predicted)))
+    return alarm_counts(predicted, actual)[0]
 
 
 def metrics(data, scores, limits, gap):
@@ -256,8 +271,7 @@ def metrics(data, scores, limits, gap):
             spans = row.get("coverage", {}).get(name, [])
             truth = [[e["start"], e["end"]] for e in row.get("events", []) if e["class"] == name]
             predicted = episodes(record["frames"], name, limits[name], gap, spans)
-            count = matched(predicted, truth)
-            false = sum(not any(overlaps(p, t) for t in truth) for p in predicted)
+            count, false = alarm_counts(predicted, truth)
             positives += len(truth)
             recalled += count
             false_alarms += false
