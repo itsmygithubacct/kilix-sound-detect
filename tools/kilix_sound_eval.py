@@ -5,6 +5,8 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import os
+import tempfile
 from pathlib import Path
 import runpy
 import subprocess
@@ -107,7 +109,20 @@ def manifest(path):
     return data
 
 
-def score(path, model, split, control):
+def score(path, model, split, control, output_path=None):
+    if output_path is None:
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stream:
+            score_to(stream, path, model, split, control)
+            stream.seek(0)
+            return json.load(stream)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                     dir=Path(output_path).parent) as stream:
+        score_to(stream, path, model, split, control)
+        stream.flush()
+        os.link(stream.name, output_path)
+
+
+def score_to(stream, path, model, split, control):
     data = manifest(path)
     identity = model_identity(model)
     require_content_authority()
@@ -119,38 +134,51 @@ def score(path, model, split, control):
     mapping = {i: identity["groups"][name] for i, name in enumerate(CLASSES)}
     if engine.samples != 15600:
         raise ValueError("unexpected model mapping or input")
-    records = []
+    metadata = {"schema": "kilix.sound-scores/1", "manifest_sha256": digest(path), "split": split,
+            "control": control, "model": identity, "threads": 1,
+            "classifier_sha256": digest(tool), "evaluator_sha256": digest(__file__),
+            "packages": {name: importlib.metadata.version(name) for name in ("numpy", "ai-edge-litert")},
+            "ffmpeg": subprocess.check_output(["ffmpeg", "-version"], text=True).splitlines()[0]}
+
+    stream.write(json.dumps(metadata, allow_nan=False)[:-1] + ', "records": [')
+    seen = False
     for row in data["recordings"]:
         if row["split"] != split:
             continue
         audio = Path(path).resolve().parent / row["audio"]
         if digest(audio) != row["sha256"]:
             raise ValueError("audio hash mismatch")
-        samples = classifier["read_wav"](str(audio), "linear" if control == "linear" else "ffmpeg")
-        if abs(len(samples) / 16000 - row["duration_s"]) > 1 / 16000 + 1e-9:
-            raise ValueError("declared and decoded durations differ")
-        frames = []
+        if seen:
+            stream.write(",")
+        seen = True
+        stream.write('{"id":' + json.dumps(row["id"]) + ',"frames":[')
         hop = 8000 if control == "overlap" else 16000
-        for start in range(0, len(samples) - 16000 + 1, hop):
-            raw = engine.scores(samples[start:start + 16000])
+        resampler = "linear" if control == "linear" else "ffmpeg"
+        last_end = total = 0
+        for start, window in classifier["audio_windows"](audio, resampler, hop):
+            total = start + len(window)
+            if len(window) < 16000:
+                break
+            raw = engine.scores(window)
             if len(raw) != 521 or not all(math.isfinite(float(x)) and 0 <= x <= 1 for x in raw):
                 raise ValueError("invalid model scores")
             values = {}
             for class_id, indices in mapping.items():
                 values[CLASSES[class_id]] = (sum(float(raw[i]) for i in indices) / len(indices)
                                             if control == "mean-group" else max(float(raw[i]) for i in indices))
-            frames.append({"start": (start + 400) / 16000, "end": (start + 16000) / 16000,
-                           "decision_time": (start + 16000) / 16000, "scores": values,
-                           "audioset": [float(value) for value in raw]})
-        records.append({"id": row["id"], "frames": frames,
-                        "dropped_tail_s": max(0, len(samples) / 16000 - (frames[-1]["end"] if frames else 0))})
-    if not records:
+            if last_end:
+                stream.write(",")
+            last_end = start + 16000
+            frame = {"start": (start + 400) / 16000, "end": last_end / 16000,
+                     "decision_time": last_end / 16000, "scores": values,
+                     "audioset": [float(value) for value in raw]}
+            stream.write(json.dumps(frame, allow_nan=False))
+        if abs(total / 16000 - row["duration_s"]) > 1 / 16000 + 1e-9:
+            raise ValueError("declared and decoded durations differ")
+        stream.write('],"dropped_tail_s":' + str((total - last_end) / 16000) + '}')
+    if not seen:
         raise ValueError("split has no recordings")
-    return {"schema": "kilix.sound-scores/1", "manifest_sha256": digest(path), "split": split,
-            "control": control, "model": identity, "records": records, "threads": 1,
-            "classifier_sha256": digest(tool), "evaluator_sha256": digest(__file__),
-            "packages": {name: importlib.metadata.version(name) for name in ("numpy", "ai-edge-litert")},
-            "ffmpeg": subprocess.check_output(["ffmpeg", "-version"], text=True).splitlines()[0]}
+    stream.write("]}\n")
 
 
 def validate_scores(data, scores, manifest_sha):
@@ -322,7 +350,8 @@ def main():
     options = parser.parse_args()
     data = manifest(options.manifest)
     if options.command == "score":
-        output = score(options.manifest, options.model, options.split, options.control)
+        score(options.manifest, options.model, options.split, options.control, options.output)
+        return 0
     elif options.command == "calibrate":
         output = calibrate(data, read_json(options.scores), digest(options.manifest), digest(options.scores))
         with Path(options.threshold_output).open("x", encoding="utf-8") as stream:

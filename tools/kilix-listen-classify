@@ -245,69 +245,76 @@ def load(path, conf):
     return model, mapping
 
 
-def read_wav(path, resampler="linear"):
+def audio_blocks(path, resampler):
+    """Decode blocks of up to one second of mono float32 audio."""
+    import numpy as np
     if resampler == "ffmpeg":
         import subprocess
-        import numpy as np
-        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin",
-            "-i", os.fspath(path), "-vn", "-ac", "1", "-ar", str(RATE),
-            "-f", "s16le", "pipe:1"])
-        return np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
-    return read_wav_linear(path)
+        args = ["ffmpeg", "-v", "error", "-nostdin", "-i", os.fspath(path),
+                "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"]
+        with subprocess.Popen(args, stdout=subprocess.PIPE) as process:
+            try:
+                while raw := process.stdout.read(WINDOW_BYTES):
+                    yield np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+            finally:
+                process.stdout.close()
+            if process.wait():
+                raise ValueError("audio decoder failed")
+        return
 
-
-def read_wav_linear(path):
-    """A wav file as float32 mono at 16 kHz.
-
-    `wave` plus numpy rather than audioop, which was removed in Python
-    3.13; this has to keep working on hosts newer than the one it was
-    written on.
-    """
     import wave
+    with wave.open(os.fspath(path), "rb") as wav:
+        width = wav.getsampwidth()
+        if width not in (1, 2, 4):
+            raise ValueError(f"{width * 8}-bit wav is not supported")
+        frames = wav.getnframes()
+        count = frames * RATE // wav.getframerate()
+        for start in range(0, count, RATE):
+            # Preserve the endpoints of the original whole-clip interpolation.
+            positions = np.arange(start, min(start + RATE, count), dtype="float64")
+            positions *= (frames - 1) / max(1, count - 1)
+            positions = np.minimum(positions, frames - 1)
+            first = int(positions[0])
+            last = int(np.ceil(positions[-1]))
+            wav.setpos(first)
+            raw = wav.readframes(last - first + 1)
+            samples = np.frombuffer(raw, dtype={1: "u1", 2: "<i2", 4: "<i4"}[width]).astype("float32")
+            if width == 1:
+                samples -= 128.0
+            samples /= 2 ** (8 * width - 1)
+            samples = samples.reshape(-1, wav.getnchannels()).mean(axis=1)
+            yield np.interp(positions - first, np.arange(len(samples)), samples).astype("float32")
 
+
+def audio_windows(path, resampler, hop):
+    """Yield complete windows and one final partial buffer for sample accounting."""
     import numpy as np
-
-    with wave.open(path, "rb") as handle:
-        width = handle.getsampwidth()
-        channels = handle.getnchannels()
-        rate = handle.getframerate()
-        frames = handle.readframes(handle.getnframes())
-    if width == 1:
-        samples = (np.frombuffer(frames, dtype=np.uint8).astype("float32")
-                   - 128.0) / 128.0
-    elif width == 2:
-        samples = np.frombuffer(frames, dtype="<i2").astype("float32") / 32768.0
-    elif width == 4:
-        samples = np.frombuffer(frames, dtype="<i4").astype("float32") / \
-            2147483648.0
-    else:
-        raise ValueError(f"{width * 8}-bit wav is not supported")
-    if channels > 1:
-        samples = samples.reshape(-1, channels).mean(axis=1)
-    if rate != RATE:
-        # Linear interpolation.  This is for auditioning a model against
-        # a known sound, not for the live path, which arrives at 16 kHz
-        # already because ffmpeg was told to.
-        count = int(len(samples) * RATE / rate)
-        samples = np.interp(np.linspace(0.0, len(samples) - 1.0, count),
-                            np.arange(len(samples)), samples).astype("float32")
-    return samples
+    pending = np.empty(0, dtype="float32")
+    start = 0
+    for block in audio_blocks(path, resampler):
+        pending = np.concatenate((pending, block))
+        while len(pending) >= RATE:
+            yield start, pending[:RATE]
+            pending = pending[hop:]
+            start += hop
+    yield start, pending
 
 
 def command_wav(model, mapping, path, conf, policy=None, resampler="ffmpeg"):
     """Classify a file a window at a time - how a model gets checked
     against a known sound without waiting for a camera to hear one."""
-    samples = read_wav(path, resampler)
     policy = policy or thresholds(None, conf)
-    step = RATE
-    if len(samples) < step:
+    heard = {}
+    complete = False
+    for _, window in audio_windows(path, resampler, RATE):
+        if len(window) < RATE:
+            break
+        complete = True
+        for class_id, score in classify(model, mapping, window, 0.0):
+            heard[class_id] = max(heard.get(class_id, 0.0), score)
+    if not complete:
         print("no complete one-second window", file=sys.stderr)
         return 1
-    heard = {}
-    for start in range(0, max(len(samples) - step + 1, 1), step):
-        for class_id, score in classify(model, mapping,
-                                        samples[start:start + step], 0.0):
-            heard[class_id] = max(heard.get(class_id, 0.0), score)
     name = os.path.basename(path)
     if not heard:
         print(f"{name}: silence, as far as this model is concerned")
