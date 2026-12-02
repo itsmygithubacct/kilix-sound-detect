@@ -47,6 +47,8 @@ struct ksd_listener {
     int from_child;
     float thresholds[KSD_CLASS_COUNT];
     int timeout_ms;
+    bool live_source;
+    int64_t audio_deadline_ms;
     bool broken;
     /* Broken by the classifier rather than by the audio ending: a
      * listener like this cannot be pointed at another source, because
@@ -498,6 +500,15 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 /* -------------------------------- lifetime ------------------------------- */
 
 static void reap(pid_t child);
+static int64_t now_ms(void);
+
+static void set_audio_deadline(ksd_listener *listener, const char *source)
+{
+    const char *device;
+    listener->live_source = source_is_microphone(source, &device) ||
+        strncasecmp(source, "rtsp://", 7) == 0 || strncasecmp(source, "rtsps://", 8) == 0;
+    listener->audio_deadline_ms = now_ms() + listener->timeout_ms;
+}
 
 /* Read a bounded JSON manifest and recognize only its top-level schema.
  * Runtime manifests are data, not a substring or a line-oriented format. */
@@ -951,6 +962,7 @@ bool ksd_open(
      * kill-on-EPIPE in force.  Children spawned here are put back to the
      * default before their exec, so only this process is affected.
      */
+    set_audio_deadline(listener, source);
     (void)signal(SIGPIPE, SIG_IGN);
     *out = listener;
     return true;
@@ -1030,6 +1042,7 @@ bool ksd_reopen(ksd_listener *listener, const char *source)
     if (listener->ffmpeg < 0) {
         return fail(listener, "the audio cannot be opened");
     }
+    set_audio_deadline(listener, source);
     return true;
 }
 
@@ -1039,10 +1052,14 @@ static bool read_exactly(int fd, uint8_t *bytes, size_t size, int timeout_ms)
 {
     size_t offset = 0u;
 
+    int64_t deadline = now_ms() + timeout_ms;
     while (offset < size) {
+        int64_t left = deadline - now_ms();
+        if (left <= 0) return false;
         struct pollfd descriptor = {fd, POLLIN, 0};
-        const int ready = poll(&descriptor, 1u, timeout_ms);
+        const int ready = poll(&descriptor, 1u, (int)left);
         ssize_t got;
+        if (ready < 0 && errno == EINTR) continue;
 
         if (ready <= 0) {
             return false;
@@ -1145,6 +1162,7 @@ static bool deliver(ksd_listener *listener, const uint8_t *reply,
         events[written++] = found[i];
     }
     listener->windows++;
+    listener->audio_deadline_ms = now_ms() + listener->timeout_ms;
     if (count != NULL) {
         *count = written;
     }
@@ -1259,12 +1277,15 @@ bool ksd_step(
             ssize_t got;
 
             if (poll(&descriptor, 1u, 0) <= 0) {
+                if (listener->live_source && now_ms() >= listener->audio_deadline_ms)
+                    return fail(listener, "audio input timed out");
                 return false;   /* not a second of audio yet */
             }
             got = read(listener->audio_fd, raw + listener->filled,
                        want - listener->filled);
             if (got > 0) {
                 listener->filled += (size_t)got;
+                listener->audio_deadline_ms = now_ms() + listener->timeout_ms;
                 continue;
             }
             if (got < 0 && errno == EINTR) {
