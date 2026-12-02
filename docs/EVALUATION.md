@@ -23,6 +23,12 @@ inspect or move that backup before another replacement. The Kilix launcher
 installer delegates to this assembler and records a single wrapper path. After
 moving the installation, rerun its `--print-path` to refresh the selection.
 
+Packaged and bundled classifiers have a 60-second startup allowance for imports,
+verification and model loading. Only the unused allowance at the first request
+is added to its normal inference timeout. The first reply ends the allowance.
+For custom classifiers this defaults to zero. Set `KILIX_SOUND_STARTUP_SECONDS`
+to override the allowance in either case.
+
 ## One threshold policy
 
 `KILIX_SOUND_THRESHOLDS` optionally names a UTF-8 file:

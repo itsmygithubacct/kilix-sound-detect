@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -54,6 +55,7 @@ struct ksd_listener {
     int from_child;
     float thresholds[KSD_CLASS_COUNT];
     int timeout_ms;
+    int64_t startup_until_ms;
     bool live_source;
     int64_t audio_deadline_ms;
     bool broken;
@@ -377,7 +379,7 @@ failed:
     close(fds[1]);
     return false;
 }
- 
+
 static ssize_t write_request(int fd, const void *data, size_t size)
 {
     sigset_t mask, original, pending;
@@ -606,6 +608,14 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 
 static void reap(pid_t child, int *handle);
 static int64_t now_ms(void);
+
+static int window_timeout_ms(const ksd_listener *listener)
+{
+    int64_t startup = listener->startup_until_ms - now_ms();
+    if (startup <= 0) return listener->timeout_ms;
+    int64_t total = startup + listener->timeout_ms;
+    return total > INT_MAX ? INT_MAX : (int)total;
+}
 
 static void set_audio_deadline(ksd_listener *listener, const char *source)
 {
@@ -886,6 +896,7 @@ bool ksd_open(
         free(listener);
         return false;
     }
+    if (options->timeout_seconds > INT_MAX / 1000) { free(listener); return false; }
     listener->nonblocking = options->nonblocking;
     listener->timeout_ms =
         (options->timeout_seconds > 0 ? options->timeout_seconds : 5) * 1000;
@@ -935,6 +946,20 @@ bool ksd_open(
         free(listener);
         return false;
     }
+    const char *base = strrchr(chosen[0], '/');
+    long startup = strcmp(base ? base + 1 : chosen[0], KSD_CLASSIFIER_NAME) == 0 ? 60 : 0;
+    const char *setting_start = getenv("KILIX_SOUND_STARTUP_SECONDS");
+    if (setting_start && *setting_start) {
+        char *end;
+        errno = 0;
+        startup = strtol(setting_start, &end, 10);
+        if (errno || *end || startup < 0 || startup > INT_MAX / 1000) {
+            free(listener);
+            errno = EINVAL;
+            return false;
+        }
+    }
+    listener->startup_until_ms = now_ms() + startup * 1000;
     if (!pipe_cloexec(to_child)) {
         free(listener);
         return false;
@@ -1285,6 +1310,7 @@ static bool deliver(ksd_listener *listener, const uint8_t *reply,
          i++) {
         events[written++] = found[i];
     }
+    listener->startup_until_ms = 0;
     listener->windows++;
     listener->audio_deadline_ms = now_ms() + listener->timeout_ms;
     if (count != NULL) {
@@ -1314,7 +1340,7 @@ static bool push(ksd_listener *listener)
 
         if (put > 0) {
             listener->write_offset += (size_t)put;
-            listener->deadline_ms = now_ms() + listener->timeout_ms;
+            listener->deadline_ms = now_ms() + window_timeout_ms(listener);
             continue;
         }
         if (put < 0 && errno == EINTR) {
@@ -1329,7 +1355,7 @@ static bool push(ksd_listener *listener)
     listener->writing = false;
     listener->awaiting = true;
     listener->reply_filled = 0u;
-    listener->deadline_ms = now_ms() + listener->timeout_ms;
+    listener->deadline_ms = now_ms() + window_timeout_ms(listener);
     return true;
 }
 
@@ -1452,7 +1478,7 @@ bool ksd_step(
             if (listener->nonblocking) {
                 listener->writing = true;
                 listener->write_offset = 0u;
-                listener->deadline_ms = now_ms() + listener->timeout_ms;
+                listener->deadline_ms = now_ms() + window_timeout_ms(listener);
                 if (!push(listener)) {
                     return false;
                 }
@@ -1476,7 +1502,7 @@ bool ksd_step(
                      * this one waits - bounded by the same timeout the
                      * reply gets, because half a window in the pipe is
                      * not something to abandon. */
-                    if (poll(&more, 1u, listener->timeout_ms) > 0) {
+                    if (poll(&more, 1u, window_timeout_ms(listener)) > 0) {
                         continue;
                     }
                 }
@@ -1485,7 +1511,7 @@ bool ksd_step(
         }
     }
     if (!read_exactly(listener->from_child, reply, sizeof(reply),
-                      listener->timeout_ms)) {
+                      window_timeout_ms(listener))) {
         return fail_wedged(listener, "the classifier did not answer in time");
     }
     return deliver(listener, reply, events, capacity, count);

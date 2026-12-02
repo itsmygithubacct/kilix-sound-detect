@@ -121,10 +121,17 @@ class Model:
             session = onnxruntime.InferenceSession(
                 path, providers=["CPUExecutionProvider"])
             spec = session.get_inputs()[0]
-            shape = [d for d in spec.shape if isinstance(d, int)]
-            self.samples = shape[-1] if shape else RATE
+            shape = spec.shape
+            if len(shape) not in (1, 2) or (len(shape) == 2 and isinstance(shape[0], int)
+                                            and shape[0] != 1):
+                raise ValueError(f"unsupported ONNX waveform shape {shape}")
+            self.samples = shape[-1] if isinstance(shape[-1], int) else RATE
+            if self.samples <= 0:
+                raise ValueError(f"invalid ONNX sample count {self.samples}")
 
             def run(waveform):
+                if len(shape) == 2:
+                    waveform = waveform.reshape(1, self.samples)
                 return session.run(None, {spec.name: waveform})[0]
 
             self._run = run

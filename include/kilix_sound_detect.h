@@ -142,7 +142,8 @@ typedef struct ksd_options {
     float min_score;
 
     /* Seconds to wait for a reply before deciding the classifier has
-     * wedged.  Default 5. */
+     * wedged. Default 5. Managed classifiers receive a separate startup
+     * allowance before the first reply (KILIX_SOUND_STARTUP_SECONDS). */
     int timeout_seconds;
 
     /*
@@ -158,8 +159,8 @@ typedef struct ksd_options {
      * false, the reply is gathered a piece at a time on later steps, and
      * the events land on the step where it completes - the same scores,
      * one call later.  The timeout still applies, judged against the
-     * clock rather than sat through.  Poll ksd_fd() and ksd_reply_fd()
-     * to know when a step is worth taking.
+     * clock rather than sat through. Call ksd_wait() between steps so the
+     * active request, reply or audio deadline can wake the caller.
      */
     bool nonblocking;
 } ksd_options;

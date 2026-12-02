@@ -63,6 +63,25 @@ class PolicyTests(unittest.TestCase):
                 main()
             self.assertEqual(caught.exception.code, 2)
 
+    def test_onnx_waveform_shapes(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy required for ONNX input shape test")
+        model = runpy.run_path(str(ROOT / "tools/kilix-listen-classify"))["Model"]
+        for shape, expected in (([15600], (15600,)), ([1, 15600], (1, 15600)),
+                                ([1, "samples"], (1, 16000))):
+            spec = SimpleNamespace(name="audio", shape=shape)
+            def run(_, feed):
+                self.assertEqual(feed["audio"].shape, expected)
+                return [np.zeros(521)]
+            session = SimpleNamespace(get_inputs=lambda: [spec], run=run)
+            module = SimpleNamespace(InferenceSession=lambda *a, **kw: session)
+            with patch.dict(sys.modules, onnxruntime=module):
+                self.assertEqual(len(model("fixture.onnx").scores(np.zeros(16000))), 521)
+
     def scan(self, directory, *args, classifier=None):
         environment = dict(os.environ, KILIX_SOUND_HOME=str(directory),
                            KILIX_SOUND_CLASSIFIER=classifier or f"{sys.executable} {ROOT}/tests/fake_classify.py")
