@@ -188,3 +188,16 @@ sys.exit(0 if Path(sys.argv[1]).stat().st_size > 0 else 1)
         path.unlink()
         path.mkdir()
         self.assertNotEqual(self.cli("report").returncode, 0)
+
+    def test_cold_start_budget(self):
+        fixture = self.home / "cold.py"
+        fixture.write_text("""import sys, time
+time.sleep(.85)
+sys.stdin.buffer.read(32000)
+time.sleep(.65)
+sys.stdout.buffer.write(bytes(480))
+sys.stdout.buffer.flush()
+""")
+        self.env.update(KILIX_SOUND_CLASSIFIER=f"python3 {fixture}", KILIX_SOUND_STARTUP_SECONDS="1")
+        result = self.transport(ROOT / "build/test-listen.wav")
+        self.assertIn("ready", result.stdout)
