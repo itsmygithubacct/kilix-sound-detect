@@ -38,6 +38,9 @@ class AuthorityTests(unittest.TestCase):
             if shutil.which("uv"):
                 command = ["uv", "pip", "install", "--python", sys.executable]
             else:
+                import importlib.util
+                if importlib.util.find_spec("pip") is None:
+                    self.skipTest("wheel installer unavailable")
                 command = [sys.executable, "-m", "pip", "install"]
             result = subprocess.run([*command, "--only-binary", ":all:", "--no-index",
                                      "--find-links", str(base), "--target", str(base / "site"),

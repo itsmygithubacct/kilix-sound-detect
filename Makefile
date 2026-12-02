@@ -51,7 +51,7 @@ LIB_OBJECTS := $(BUILD_DIR)/kilix_sound_detect.o
 STATIC_LIB := $(BUILD_DIR)/lib$(PROJECT).a
 COMMAND := $(BUILD_DIR)/$(COMMAND_NAME)
 
-TESTS := $(BUILD_DIR)/test-listen $(BUILD_DIR)/test-app
+TESTS := $(BUILD_DIR)/test-listen $(BUILD_DIR)/test-app $(BUILD_DIR)/test-backpressure
 
 # The classifier and the model fetcher are spawned by name, so a command
 # installed without them is a program that can never hear anything.
@@ -88,11 +88,14 @@ $(COMMAND): $(CMD_OBJECTS) $(STATIC_LIB) $(CMD_VENDOR_OBJECTS) | $(BUILD_DIR)
 		$(CMD_LDLIBS) -o $@
 
 $(BUILD_DIR)/test-listen: tests/test_listen.c $(STATIC_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -lm -o $@
 
 $(BUILD_DIR)/test-app: tests/test_app.c $(BUILD_DIR)/ksd_app.o $(STATIC_LIB) \
 		| $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CMD_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@
+	$(CC) $(CPPFLAGS) $(CMD_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -lm -o $@
+
+$(BUILD_DIR)/test-backpressure: tests/test_backpressure.c src/kilix_sound_detect.c include/kilix_sound_detect.h | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -lm -o $@
 
 # The command's own --selftest runs here too: it is the only check
 # available on a machine that has the program but not this source tree.
