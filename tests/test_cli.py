@@ -174,3 +174,17 @@ sys.exit(0 if Path(sys.argv[1]).stat().st_size > 0 else 1)
         self.assertEqual(len(set(path for _, path in rows)), 2)
         self.assertEqual([code for code, _ in rows], [0, 0])
         self.assertTrue(all(not Path(path).exists() for _, path in rows))
+
+    def test_labels_round_trip_and_report_errors(self):
+        import csv
+        names = ["a,b.wav", "a;b.wav", '"quoted"\nclip.wav', "a" * 1800 + ".wav"]
+        for name in names:
+            result = self.cli("label", name, "yes", "--class", "dog")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.home / "labels.csv"
+        with path.open(newline="") as stream:
+            self.assertEqual([r["file"] for r in csv.DictReader(stream)], names)
+        self.assertIn("4 judged", self.cli("report").stdout)
+        path.unlink()
+        path.mkdir()
+        self.assertNotEqual(self.cli("report").returncode, 0)
