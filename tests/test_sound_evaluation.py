@@ -92,6 +92,33 @@ class EvaluationTests(unittest.TestCase):
                                  [1 + i / 2 for i in range(2 * seconds - 1)])
             self.assertLess(peaks[1], peaks[0] + 2_000_000)
 
+    def test_ordered_matching_and_scaling(self):
+        from itertools import permutations
+        from random import Random
+        rng = Random(29)
+        truth = [[0, 1], [2, 3], [5, 7], [9, 10]]
+        for _ in range(40):
+            predictions = [[s, s + rng.randint(1, 6)] for s in rng.choices(range(12), k=4)]
+            ref = max(sum(evaluation.overlaps(p, a) for p, a in zip(predictions, perm))
+                      for perm in permutations(truth))
+            self.assertEqual(evaluation.matched(predictions, truth), ref)
+        class Point(int):
+            comparisons = 0
+            def __lt__(self, other):
+                Point.comparisons += 1
+                return int(self) < int(other)
+            def __le__(self, other):
+                Point.comparisons += 1
+                return int(self) <= int(other)
+            def __ge__(self, other):
+                Point.comparisons += 1
+                return int(self) >= int(other)
+        for size in (100, 300):
+            Point.comparisons = 0
+            intervals = [[Point(2 * i), Point(2 * i + 1)] for i in range(size)]
+            self.assertEqual(evaluation.matched(intervals, intervals), size)
+            self.assertLess(Point.comparisons, 24 * size)
+
     def test_event_recall_false_alarm_exposure_and_unknowns(self):
         data, scores = fixture()
         result = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), .05)
