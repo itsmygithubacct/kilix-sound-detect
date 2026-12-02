@@ -1,6 +1,7 @@
 #include "ksd_app.h"
 
 #include <fcntl.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,13 @@
 
 /* ---------------------------------- paths -------------------------------- */
 
+static bool ensure_directory(char *path)
+{
+    if (mkdir(path, 0700) == 0) return true;
+    struct stat info;
+    return errno == EEXIST && stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
 bool ksd_paths_home(char *out, size_t size)
 {
     const char *override_home = getenv("KILIX_SOUND_HOME");
@@ -20,39 +28,31 @@ bool ksd_paths_home(char *out, size_t size)
     if (out == NULL || size == 0u) {
         return false;
     }
+    int length;
     if (override_home != NULL && override_home[0] != '\0') {
-        if (snprintf(out, size, "%s", override_home) < 0) {
-            return false;
-        }
+        length = snprintf(out, size, "%s", override_home);
     } else {
         base = getenv("XDG_DATA_HOME");
         if (base != NULL && base[0] != '\0') {
-            if (snprintf(out, size, "%s/gpu_terminal/kilix-sound-detect",
-                         base) < 0) {
-                return false;
-            }
+            length = snprintf(out, size, "%s/gpu_terminal/kilix-sound-detect", base);
         } else {
             const char *home = getenv("HOME");
 
             if (home == NULL || home[0] == '\0') {
                 return false;
             }
-            if (snprintf(out, size,
-                         "%s/.local/gpu_terminal/kilix-sound-detect",
-                         home) < 0) {
-                return false;
-            }
+            length = snprintf(out, size, "%s/.local/gpu_terminal/kilix-sound-detect", home);
         }
     }
-    /* 0700 throughout: what a microphone heard is nobody else's. */
-    if (mkdir(out, 0700) != 0) {
-        struct stat info;
-
-        if (stat(out, &info) != 0 || !S_ISDIR(info.st_mode)) {
-            return false;
-        }
+    if (length <= 0 || (size_t)length >= size) return false;
+    for (char *p = out + 1; *p; p++) {
+        if (*p != '/' || p[-1] == '/') continue;
+        *p = '\0';
+        bool ok = ensure_directory(out);
+        *p = '/';
+        if (!ok) return false;
     }
-    return true;
+    return ensure_directory(out);
 }
 
 bool ksd_paths_file(char *out, size_t size, const char *name)
@@ -62,7 +62,8 @@ bool ksd_paths_file(char *out, size_t size, const char *name)
     if (out == NULL || name == NULL || !ksd_paths_home(home, sizeof(home))) {
         return false;
     }
-    return snprintf(out, size, "%s/%s", home, name) > 0;
+    int length = snprintf(out, size, "%s/%s", home, name);
+    return length > 0 && (size_t)length < size;
 }
 
 /* --------------------------------- safety -------------------------------- */
@@ -164,17 +165,24 @@ bool ksd_play(const char *path, double gain_db)
                         (char *)"-loglevel", (char *)"error",
                         (char *)"-nostdin", (char *)"-y", (char *)"-i",
                         (char *)path, (char *)"-af", filter,
-                        (char *)"-ar", (char *)"22050", amplified, NULL};
+                        (char *)"-ar", (char *)"22050", (char *)"-f", (char *)"wav", amplified, NULL};
 
         /* A limiter after the gain, or a clip that was already loud
          * arrives as a burst of distortion and tells the listener
          * nothing. */
         (void)snprintf(filter, sizeof(filter),
                        "highpass=f=60,volume=%.1fdB,alimiter", gain_db);
-        if (ksd_paths_file(amplified, sizeof(amplified), "audition.wav") &&
-            run(argv)) {
-            target = amplified;
-            made_copy = true;
+        if (ksd_paths_file(amplified, sizeof(amplified), "audition-XXXXXX")) {
+            int fd = mkstemp(amplified);
+            if (fd >= 0) {
+                close(fd);
+                if (run(argv)) {
+                    target = amplified;
+                    made_copy = true;
+                } else {
+                    unlink(amplified);
+                }
+            }
         }
     }
     if (have("paplay")) {
@@ -192,7 +200,7 @@ bool ksd_play(const char *path, double gain_db)
 
         ok = run(argv);
     } else {
-        return false;
+        ok = false;
     }
     if (made_copy) {
         (void)remove(amplified);
@@ -279,10 +287,10 @@ bool ksd_label_add(
     }
     (void)strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &parts);
 
-    file = fopen(labels, "a");
-    if (file == NULL) {
-        return false;
-    }
+    int fd = open(labels, O_CREAT | O_APPEND | O_WRONLY, 0600);
+    if (fd < 0) return false;
+    file = fdopen(fd, "a");
+    if (file == NULL) { close(fd); return false; }
     if (ftell(file) == 0) {
         (void)fprintf(file, "when,file,class,score,verdict,note\n");
     }

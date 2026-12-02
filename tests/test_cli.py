@@ -140,3 +140,37 @@ while len(sys.stdin.buffer.read(32000)) == 32000:
         result = self.transport("missing-file.wav", "reaped")
         self.assertIn("handler=1", result.stdout)
         self.assertLess(int(result.stdout.split("close_ms=")[1]), 500)
+
+    def test_fresh_label_home(self):
+        import stat
+        self.env.pop("KILIX_SOUND_HOME")
+        self.env["XDG_DATA_HOME"] = str(self.home / "xdg")
+        result = self.cli("label", "clip.wav", "yes", "--class", "dog", umask=0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        home = self.home / "xdg/gpu_terminal/kilix-sound-detect"
+        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((home / "labels.csv").stat().st_mode), 0o600)
+
+    def test_parallel_auditions_have_distinct_audio(self):
+        from concurrent.futures import ThreadPoolExecutor
+        player = self.home / "paplay"
+        player.write_text("""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+Path(os.environ['OBSERVE']).write_text(sys.argv[1])
+time.sleep(.2)
+sys.exit(0 if Path(sys.argv[1]).stat().st_size > 0 else 1)
+""")
+        player.chmod(0o700)
+        self.env.update(PATH=str(self.home) + os.pathsep + self.env["PATH"],
+                        KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
+        def play(index):
+            seen = self.home / str(index)
+            result = subprocess.run([CLI, "play", ROOT / "build/test-listen.wav"],
+                                    env=dict(self.env, OBSERVE=str(seen)), capture_output=True)
+            return result.returncode, seen.read_text()
+        with ThreadPoolExecutor(2) as workers:
+            rows = list(workers.map(play, range(2)))
+        self.assertEqual(len(set(path for _, path in rows)), 2)
+        self.assertEqual([code for code, _ in rows], [0, 0])
+        self.assertTrue(all(not Path(path).exists() for _, path in rows))

@@ -274,8 +274,8 @@ static int command_listen(const char *source, float threshold,
 {
     ksd_options options;
     ksd_listener *listener = NULL;
-    char log_path[KSD_PATH_MAX];
-    char classify_log[KSD_PATH_MAX];
+    char log_path[KSD_PATH_MAX] = "";
+    char classify_log[KSD_PATH_MAX] = "";
     char title[256];
     uint64_t windows;
     int status;
@@ -313,7 +313,8 @@ static int command_listen(const char *source, float threshold,
          * operator has no reason to know about. */
         (void)fprintf(stderr,
                       "kilix-listen: nothing was heard at all; see %s and "
-                      "%s\n", classify_log, log_path);
+                      "%s\n", options.classifier_log_path ? classify_log : "(no classifier log)",
+                      options.log_path ? log_path : "(no decoder log)");
     }
     return status;
 }
