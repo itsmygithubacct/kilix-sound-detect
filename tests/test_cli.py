@@ -201,3 +201,20 @@ sys.stdout.buffer.flush()
         self.env.update(KILIX_SOUND_CLASSIFIER=f"python3 {fixture}", KILIX_SOUND_STARTUP_SECONDS="1")
         result = self.transport(ROOT / "build/test-listen.wav")
         self.assertIn("ready", result.stdout)
+
+    def test_audition_continues_after_bad_clip(self):
+        import shutil
+        first = ROOT / "build/test-listen.wav"
+        last = self.home / "last.wav"
+        shutil.copyfile(first, last)
+        bad = self.home / "bad.wav"
+        bad.touch()
+        player = self.home / "paplay"
+        player.write_text("#!/bin/sh\nexit 0\n")
+        player.chmod(0o700)
+        self.env.update(PATH=str(self.home) + os.pathsep + self.env["PATH"],
+                        KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
+        result = self.cli("audition", first, bad, last, "--gain", "0", input="y\ny\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("2 judged", result.stdout)
+        self.assertIn(str(last), (self.home / "labels.csv").read_text())

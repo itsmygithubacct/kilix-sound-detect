@@ -136,7 +136,7 @@ sys.exit(2)
              patch.dict(load.__globals__, Model=lambda _: self.fail("model must not load")), \
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(load("fixture.tflite", 0), (None, None))
-        with patch.object(evaluation, "manifest", return_value={}), \
+        with patch.object(evaluation, "manifest_snapshot", return_value=({}, "fixture")), \
              patch.object(evaluation, "model_identity", return_value={}), \
              patch.object(evaluation, "require_content_authority", side_effect=ValueError("no receipt")), \
              patch.object(evaluation.runpy, "run_path") as loader:

@@ -367,6 +367,7 @@ static int command_audition(char **paths, int count, double gain_db,
 {
     ksd_listener *listener = NULL;
     size_t judged = 0u;
+    int status = 0;
 
     for (int i = 0; i < count; i++) {
         float peaks[KSD_CLASS_COUNT];
@@ -379,6 +380,7 @@ static int command_audition(char **paths, int count, double gain_db,
         ksd_redact(paths[i], safe, sizeof(safe));
         if (access(paths[i], R_OK) != 0) {
             (void)fprintf(stderr, "kilix-listen: cannot read %s\n", safe);
+            status = 1;
             continue;
         }
         (void)printf("\n[%d/%d] %s\n", i + 1, count, safe);
@@ -397,8 +399,15 @@ static int command_audition(char **paths, int count, double gain_db,
             return 1;
         }
         if (!sweep_with(listener, threshold, 0, false, peaks, &windows)) {
+            const char *reason = ksd_error(listener);
+            bool bad_clip = reason && (strncmp(reason, "audio ", 6) == 0 ||
+                                       strcmp(reason, "the audio ended") == 0);
             ksd_close(listener);
-            return 1;
+            listener = NULL;
+            if (!bad_clip) return 1;
+            fprintf(stderr, "kilix-listen: skipping %s\n", safe);
+            status = 1;
+            continue;
         }
         print_peaks(peaks, windows, threshold);
         best = strongest(peaks, &score);
@@ -420,7 +429,7 @@ static int command_audition(char **paths, int count, double gain_db,
             (void)fflush(stdout);
             if (fgets(answer, sizeof(answer), stdin) == NULL) {
                 ksd_close(listener);
-                return 0;
+                return status;
             }
             answer[strcspn(answer, "\r\n")] = '\0';
             if (answer[0] == 'r' || answer[0] == '\0') {
@@ -432,7 +441,7 @@ static int command_audition(char **paths, int count, double gain_db,
             if (answer[0] == 'q') {
                 (void)printf("%zu judged\n", judged);
                 ksd_close(listener);
-                return 0;
+                return status;
             }
             if (!ksd_verdict_parse(answer, &verdict)) {
                 (void)printf("  y, n, u, r, s or q\n");
@@ -451,7 +460,7 @@ static int command_audition(char **paths, int count, double gain_db,
     }
     (void)printf("\n%zu judged\n", judged);
     ksd_close(listener);
-    return 0;
+    return status;
 }
 
 static int command_label(int argc, char **argv)
