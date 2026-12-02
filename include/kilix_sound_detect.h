@@ -177,7 +177,9 @@ bool ksd_set_thresholds(ksd_listener *listener,
                         const float values[KSD_CLASS_COUNT]);
 
 /*
- * Start listening to `source`.
+ * Start listening to `source`. On systems without Linux process handles,
+ * the embedding application must leave listener-owned children to this
+ * library's reaper.
  *
  * The source is anything ffmpeg can open, and the three that matter are
  * spelled the obvious way:
