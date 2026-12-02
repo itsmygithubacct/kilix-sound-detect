@@ -321,11 +321,13 @@ static int command_play(const char *path, double gain_db, float threshold)
     float peaks[KSD_CLASS_COUNT];
     uint64_t windows = 0u;
 
+    char safe[KSD_PATH_MAX];
+    ksd_redact(path, safe, sizeof(safe));
     if (access(path, R_OK) != 0) {
-        (void)fprintf(stderr, "kilix-listen: cannot read %s\n", path);
+        (void)fprintf(stderr, "kilix-listen: cannot read %s\n", safe);
         return 1;
     }
-    (void)printf("%s\n", path);
+    (void)printf("%s\n", safe);
     if (!sweep(path, threshold, 0, false, peaks, &windows)) return 1;
     print_peaks(peaks, windows, threshold);
     if (!ksd_play(path, gain_db)) {
@@ -357,11 +359,13 @@ static int command_audition(char **paths, int count, double gain_db,
         float score = 0.0f;
         bool decided = false;
 
+        char safe[KSD_PATH_MAX];
+        ksd_redact(paths[i], safe, sizeof(safe));
         if (access(paths[i], R_OK) != 0) {
-            (void)fprintf(stderr, "kilix-listen: cannot read %s\n", paths[i]);
+            (void)fprintf(stderr, "kilix-listen: cannot read %s\n", safe);
             continue;
         }
-        (void)printf("\n[%d/%d] %s\n", i + 1, count, paths[i]);
+        (void)printf("\n[%d/%d] %s\n", i + 1, count, safe);
         /*
          * One classifier for the whole pile.  Reopening moves only the
          * audio leg, so four hundred clips load the model once rather
@@ -446,6 +450,8 @@ static int command_label(int argc, char **argv)
     if (argc < 2 || !ksd_verdict_parse(argv[1], &verdict)) {
         return usage(stderr);
     }
+    char safe[KSD_PATH_MAX];
+    ksd_redact(argv[0], safe, sizeof(safe));
     settings_init(&options);
     /* --class and --score are pulled out here because they only make
      * sense for this command. */
@@ -482,7 +488,7 @@ static int command_label(int argc, char **argv)
         if (class_id < 0) {
             (void)fprintf(stderr,
                           "kilix-listen: the model heard nothing in %s; say "
-                          "--class NAME\n", argv[0]);
+                          "--class NAME\n", safe);
             return 1;
         }
         if (score == 0.0) {
@@ -493,7 +499,7 @@ static int command_label(int argc, char **argv)
         (void)fprintf(stderr, "kilix-listen: cannot write the label file\n");
         return 1;
     }
-    (void)printf("%s: %s %s\n", argv[0], ksd_label(class_id),
+    (void)printf("%s: %s %s\n", safe, ksd_label(class_id),
                  ksd_verdict_name(verdict));
     return 0;
 }
