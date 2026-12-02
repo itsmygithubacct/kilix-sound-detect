@@ -127,7 +127,18 @@ while len(sys.stdin.buffer.read(32000)) == 32000:
             probe = os.pidfd_open(os.getpid())
         except OSError:
             self.skipTest("process descriptors unavailable")
-        os.close(probe)
+        try:
+            # Capability depends on the running kernel as well as Python.
+            if not hasattr(os, "P_PIDFD"):
+                self.skipTest("waiting by process descriptor unavailable")
+            try:
+                os.waitid(os.P_PIDFD, probe, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                pass  # A process cannot wait on itself.
+            except OSError:
+                self.skipTest("waiting by process descriptor unavailable")
+        finally:
+            os.close(probe)
         self.env["KILIX_SOUND_CLASSIFIER"] = "python3 tests/fake_classify.py"
         result = self.transport(ROOT / "build/test-listen.wav", "handles")
         self.assertIn("opened=2 closed=0", result.stdout)
@@ -218,3 +229,11 @@ sys.stdout.buffer.flush()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("2 judged", result.stdout)
         self.assertIn(str(last), (self.home / "labels.csv").read_text())
+
+    def test_debug_linkage_and_backpressure(self):
+        directory = self.home / "debug"
+        targets = [directory / name for name in ("test-listen", "test-app", "test-backpressure")]
+        result = subprocess.run(["make", f"BUILD_DIR={directory}", "CFLAGS=-O0", *targets],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        subprocess.run([targets[-1]], check=True)
