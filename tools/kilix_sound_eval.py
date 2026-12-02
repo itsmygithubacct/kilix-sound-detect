@@ -58,7 +58,7 @@ def manifest(path):
         raise ValueError("unsupported manifest schema or ontology")
     if not data.get("annotation_protocol") or not data.get("domain"):
         raise ValueError("annotation protocol and domain must be explicit")
-    ids, groups = set(), {}
+    ids, groups, audio_splits = set(), {}, {}
     for row in data["recordings"]:
         if row["id"] in ids or not row["id"] or not row["group"]:
             raise ValueError("duplicate or empty recording identity")
@@ -71,6 +71,8 @@ def manifest(path):
             raise ValueError("invalid recording duration")
         if len(row["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in row["sha256"]):
             raise ValueError("invalid audio identity")
+        if audio_splits.setdefault(row["sha256"], split) != split:
+            raise ValueError("identical audio occurs across splits")
         audio = Path(row["audio"])
         if audio.is_absolute() or ".." in audio.parts:
             raise ValueError("audio paths must be relative to the manifest")
@@ -161,12 +163,23 @@ def validate_scores(data, scores, manifest_sha):
     if len(records) != len(expected) or {r["id"] for r in records} != set(expected):
         raise ValueError("scores do not cover exactly the chosen split")
     for record in records:
-        previous = -1
-        for frame in record["frames"]:
-            start, end = interval([frame["start"], frame["end"]], expected[record["id"]]["duration_s"])
-            if start <= previous or frame["decision_time"] < end or set(frame["scores"]) != set(CLASSES):
-                raise ValueError("invalid score timeline")
-            previous = start
+        frames = record["frames"]
+        duration = expected[record["id"]]["duration_s"]
+        tail = record.get("dropped_tail_s")
+        if tail is None or not math.isfinite(tail) or tail < 0:
+            raise ValueError("invalid score frame tail")
+        decoded = (frames[-1]["end"] if frames else 0) + tail
+        if abs(decoded - duration) > 1 / 16000 + 1e-9:
+            raise ValueError("incomplete score frame coverage")
+        hop = 8000 if scores["control"] == "overlap" else 16000
+        starts = range(0, round(decoded * 16000) - 16000 + 1, hop)
+        if len(frames) != len(starts):
+            raise ValueError("incorrect score frame count")
+        for offset, frame in zip(starts, frames):
+            end = (offset + 16000) / 16000
+            if (frame["start"] != (offset + 400) / 16000 or frame["end"] != end
+                    or frame["decision_time"] != end or set(frame["scores"]) != set(CLASSES)):
+                raise ValueError("invalid score frame timeline")
             for value in frame["scores"].values():
                 threshold(value)
 

@@ -20,18 +20,32 @@ def fixture():
                             "events": [{"class": "dog", "start": .2, "end": .8, "annotation_source": "synthetic"}],
                             "weak_positive": []}]}
     frames = []
-    for start, score in [(0, .8), (1, .4), (2, .1), (3, .6), (4, .6), (5, .1)]:
+    for start, score in [(0, .8), (1, .4), (2, .1), (3, .6), (4, .6), (5, .1), (6, .1), (7, .1), (8, .1), (9, .1)]:
         values = dict.fromkeys(CLASSES, 0)
         values["dog"] = score
         frames.append({"start": start + .025, "end": start + 1, "decision_time": start + 1, "scores": values})
     scores = {"schema": "kilix.sound-scores/1", "manifest_sha256": "manifest", "split": "development",
-              "control": "deployed", "records": [{"id": "a", "frames": frames}]}
+              "control": "deployed", "records": [{"id": "a", "frames": frames, "dropped_tail_s": 0}]}
     scores.update(model={"sha256": "synthetic"}, packages={"runtime": "fixture-1"},
                   classifier_sha256="fixture", evaluator_sha256="fixture", ffmpeg="fixture", threads=1)
     return data, scores
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_missing_all_frames_and_duplicate_audio(self):
+        data, scores = fixture()
+        scores["records"][0]["frames"].clear()
+        with self.assertRaisesRegex(ValueError, "frame"):
+            evaluation.calibrate(data, scores, "manifest", "scores")
+        duplicate = copy.deepcopy(data["recordings"][0])
+        duplicate.update(id="other", group="independent", split="confirmation")
+        data["recordings"].append(duplicate)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "audio"):
+                evaluation.manifest(path)
+
     def test_event_recall_false_alarm_exposure_and_unknowns(self):
         data, scores = fixture()
         result = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), .05)
@@ -54,7 +68,7 @@ class EvaluationTests(unittest.TestCase):
         dog = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), 5)["dog"]
         self.assertEqual(dog["false_alarms"], 1)
         self.assertAlmostEqual(dog["background_hours"], 1.4 / 3600)
-        self.assertEqual(dog["ignored_unreviewed_windows"], 4)
+        self.assertEqual(dog["ignored_unreviewed_windows"], 8)
 
     def test_only_development_can_calibrate_and_missing_labels_keep_defaults(self):
         data, scores = fixture()
