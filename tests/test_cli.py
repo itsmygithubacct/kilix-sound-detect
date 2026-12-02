@@ -30,3 +30,26 @@ class CliTests(unittest.TestCase):
         for command in (result, self.cli("play", source), self.cli("audition", source)):
             self.assertNotIn(private, command.stdout + command.stderr)
             self.assertIn("example.invalid/audio", command.stdout + command.stderr)
+
+    def test_private_decoder_input(self):
+        decoder = self.home / "ffmpeg"
+        decoder.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+source = args[args.index('-i') + 1]
+manifest = sys.stdin.read() if source == 'pipe:0' else source
+print(manifest, file=sys.stderr)
+Path(os.environ['KILIX_SOUND_HOME'], 'observation').write_text(
+    str('fixture-userinfo' in ' '.join(args)) + ' ' +
+    str('fixture-userinfo' in manifest))
+sys.stdout.buffer.write(bytes(32000))
+""")
+        decoder.chmod(0o700)
+        self.env.update(PATH=str(self.home) + os.pathsep + os.environ["PATH"],
+                        KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
+        result = self.cli("scan", "rtsp://fixture-userinfo@example.invalid/audio")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / "observation").read_text(), "False True")
+        self.assertNotIn("fixture-userinfo", (self.home / "ffmpeg.log").read_text()
+                         if (self.home / "ffmpeg.log").exists() else "")
