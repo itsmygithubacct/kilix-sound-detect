@@ -272,9 +272,7 @@ int ksd_ui_render(
             break;
         }
         {
-            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
-
-            (void)poll(&waiting, 1u, 20);
+            (void)ksd_wait(listener, 20);
         }
     }
     if (ksd_windows(listener) == 0u ||

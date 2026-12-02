@@ -127,26 +127,32 @@ that has no such terminal.
 
 ```c
 #include <kilix_sound_detect.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
 
-ksd_options options;
-ksd_listener *listener = NULL;
-ksd_event heard[KSD_CLASS_COUNT];
-size_t count = 0u;
-
-ksd_options_init(&options);
-options.min_score = 0.5f;
-if (!ksd_open(&listener, "rtsp://camera/stream", &options)) {
-    return;   /* carry on deaf: this is a degradation, not a fault */
-}
-while (running) {
-    if (ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
-        for (size_t i = 0u; i < count; i++) {
-            printf("%s %.2f\n", ksd_label(heard[i].class_id),
-                   heard[i].score);
+static int listen_for_events(const char *source)
+{
+    ksd_listener *listener = NULL;
+    if (!ksd_open(&listener, source, NULL)) return 1;
+    int status = 0;
+    for (;;) {
+        ksd_event heard[KSD_CLASS_COUNT];
+        size_t count = 0;
+        if (ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
+            for (size_t i = 0; i < count; i++)
+                printf("%s %.2f\n", ksd_label(heard[i].class_id), heard[i].score);
+        } else if (ksd_error(listener)) {
+            status = strcmp(ksd_error(listener), "the audio ended") != 0;
+            break;
+        } else if (ksd_wait(listener, -1) < 0 && errno != EINTR) {
+            status = 1;
+            break;
         }
     }
+    ksd_close(listener);
+    return status;
 }
-ksd_close(listener);
 ```
 
 `ksd_step()` returning false is ordinary — a second of audio takes a second —
