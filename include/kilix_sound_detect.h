@@ -162,6 +162,10 @@ typedef struct ksd_options {
      * to know when a step is worth taking.
      */
     bool nonblocking;
+
+    /* source (also on reopen) names a trusted private ffconcat manifest
+     * containing an RTSP input and its transport options. */
+    bool rtsp_manifest;
 } ksd_options;
 
 void ksd_options_init(ksd_options *options);

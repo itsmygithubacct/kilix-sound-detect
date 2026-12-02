@@ -52,6 +52,7 @@ struct ksd_listener {
      * the pipe's framing can no longer be vouched for. */
     bool wedged;
     bool nonblocking;
+    bool rtsp_manifest;
     /* Where ffmpeg's stderr goes, kept so ksd_reopen can spawn the next
      * ffmpeg the way the first one was spawned. */
     char log_path[1024];
@@ -355,7 +356,7 @@ static bool pipe_cloexec(int fds[2])
 }
 
 static pid_t spawn_ffmpeg(const char *source, const char *log_path,
-                          int *out_fd)
+                          bool rtsp_manifest, int *out_fd)
 {
     int pipes[2];
     pid_t child;
@@ -400,7 +401,16 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         argv[count++] = (char *)"-loglevel";
         argv[count++] = (char *)"warning";
         argv[count++] = (char *)"-nostdin";
-        if (source_is_microphone(source, &device)) {
+        if (rtsp_manifest) {
+            argv[count++] = (char *)"-f";
+            argv[count++] = (char *)"concat";
+            argv[count++] = (char *)"-safe";
+            argv[count++] = (char *)"0";
+            argv[count++] = (char *)"-protocol_whitelist";
+            argv[count++] = (char *)"file,rtsp,rtsps,tcp,udp,rtp,tls,crypto";
+            argv[count++] = (char *)"-i";
+            argv[count++] = (char *)source;
+        } else if (source_is_microphone(source, &device)) {
             argv[count++] = (char *)"-f";
             argv[count++] = (char *)"pulse";
             argv[count++] = (char *)"-i";
@@ -879,10 +889,11 @@ bool ksd_open(
                        options->log_path);
         listener->has_log = true;
     }
+    listener->rtsp_manifest = options->rtsp_manifest;
     listener->ffmpeg = spawn_ffmpeg(source,
                                     listener->has_log ? listener->log_path
                                                       : NULL,
-                                    &listener->audio_fd);
+                                    listener->rtsp_manifest, &listener->audio_fd);
     if (listener->ffmpeg < 0) {
         ksd_close(listener);
         return false;
@@ -972,7 +983,7 @@ bool ksd_reopen(ksd_listener *listener, const char *source)
     listener->ffmpeg = spawn_ffmpeg(source,
                                     listener->has_log ? listener->log_path
                                                       : NULL,
-                                    &listener->audio_fd);
+                                    listener->rtsp_manifest, &listener->audio_fd);
     if (listener->ffmpeg < 0) {
         return fail(listener, "the audio cannot be opened");
     }
