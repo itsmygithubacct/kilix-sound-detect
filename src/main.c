@@ -469,6 +469,7 @@ static int command_label(int argc, char **argv)
     ksd_verdict verdict;
     const char *class_name = NULL;
     double score = 0.0;
+    bool score_supplied = false;
     int class_id;
     int rest = 2;
 
@@ -485,7 +486,15 @@ static int command_label(int argc, char **argv)
             class_name = argv[++i];
             rest = i + 1;
         } else if (strcmp(argv[i], "--score") == 0 && i + 1 < argc) {
-            score = atof(argv[++i]);
+            const char *value = argv[++i];
+            char *end;
+            errno = 0;
+            score = strtod(value, &end);
+            if (end == value || *end || errno || !isfinite(score) || score < 0 || score > 1) {
+                fprintf(stderr, "kilix-listen: --score must be a finite value between 0 and 1\n");
+                return 2;
+            }
+            score_supplied = true;
             rest = i + 1;
         } else {
             break;
@@ -516,7 +525,7 @@ static int command_label(int argc, char **argv)
                           "--class NAME\n", safe);
             return 1;
         }
-        if (score == 0.0) {
+        if (!score_supplied) {
             score = (double)best;
         }
     }

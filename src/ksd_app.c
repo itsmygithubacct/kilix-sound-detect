@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,7 +265,8 @@ bool ksd_label_add(
     struct tm parts;
     char when[32];
 
-    if (path == NULL || !ksd_paths_file(labels, sizeof(labels),
+    if (!isfinite(score) || score < 0 || score > 1 || path == NULL ||
+        !ksd_paths_file(labels, sizeof(labels),
                                         "labels.csv")) {
         return false;
     }
