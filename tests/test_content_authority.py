@@ -18,6 +18,34 @@ import kilix_sound_runtime as runtime
 
 
 class AuthorityTests(unittest.TestCase):
+    def test_wheel_digest_checked_before_unpack(self):
+        import re
+        import subprocess
+        import shutil
+        requirements = (ROOT / "tools/yamnet-requirements.txt").read_text()
+        pin = re.search(r"^flatbuffers==[^\n]*(?:\n    --hash=[^\n]*)*", requirements, re.M)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            path = base / "pin.txt"
+            path.write_text(pin + "\n")
+            import zipfile
+            dist = "flatbuffers-25.12.19.dist-info/"
+            with zipfile.ZipFile(base / "flatbuffers-25.12.19-py2.py3-none-any.whl", "w") as wheel:
+                wheel.writestr(dist + "METADATA", "Metadata-Version: 2.1\nName: flatbuffers\nVersion: 25.12.19\n")
+                wheel.writestr(dist + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+                wheel.writestr(dist + "RECORD", "")
+                wheel.writestr("flatbuffers/__init__.py", "# synthetic distribution\n")
+            if shutil.which("uv"):
+                command = ["uv", "pip", "install", "--python", sys.executable]
+            else:
+                command = [sys.executable, "-m", "pip", "install"]
+            result = subprocess.run([*command, "--only-binary", ":all:", "--no-index",
+                                     "--find-links", str(base), "--target", str(base / "site"),
+                                     "-r", str(path)], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertRegex(result.stderr.lower(), "hash mismatch|hashes|hash verification|hash does not match")
+            self.assertFalse((base / "site/flatbuffers").exists())
+
     def test_real_process_verification_is_required_and_revocation_is_seen(self):
         with tempfile.TemporaryDirectory() as directory:
             host = Path(directory) / "host"

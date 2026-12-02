@@ -100,7 +100,7 @@ def assemble(destination, model, installer="uv", wheelhouse=None):
                            Path(model).with_name("yamnet.provenance.json")):
             if provenance.is_file():
                 shutil.copyfile(provenance, stage / "models" / provenance.name)
-        arguments = ["--target", str(stage / "site"), "--only-binary", ":all:",
+        arguments = ["--require-hashes", "--target", str(stage / "site"), "--only-binary", ":all:",
                      "-r", str(stage / "lib/yamnet-requirements.txt")]
         if wheelhouse:
             arguments += ["--no-index", "--find-links", str(Path(wheelhouse).resolve())]
