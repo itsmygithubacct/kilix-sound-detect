@@ -107,6 +107,8 @@ def fetch(name, model, directory, force):
               "or pass --force", file=sys.stderr)
         return 1
 
+    if os.path.abspath(directory) == os.path.abspath(models_dir()):
+        os.makedirs(os.path.dirname(directory), mode=0o700, exist_ok=True)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=directory, suffix=".part")
     os.close(handle)
