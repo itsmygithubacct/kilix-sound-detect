@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -242,23 +243,14 @@ bool ksd_verdict_parse(const char *text, ksd_verdict *out)
     return false;
 }
 
-/* Commas and newlines are structural in the file, so they are replaced
- * rather than escaped: a note is prose, and mangling one character of it
- * beats a format that needs a parser. */
-static void sanitise(const char *text, char *out, size_t size)
+static bool csv_string(FILE *file, const char *text)
 {
-    size_t written = 0u;
-
-    if (text == NULL) {
-        out[0] = '\0';
-        return;
+    if (fputc('"', file) == EOF) return false;
+    for (; *text; text++) {
+        if (*text == '"' && fputc('"', file) == EOF) return false;
+        if (fputc(*text, file) == EOF) return false;
     }
-    while (*text != '\0' && written + 1u < size) {
-        const char c = *text++;
-
-        out[written++] = (c == ',' || c == '\n' || c == '\r') ? ';' : c;
-    }
-    out[written] = '\0';
+    return fputc('"', file) != EOF;
 }
 
 bool ksd_label_add(
@@ -266,8 +258,6 @@ bool ksd_label_add(
     const char *note)
 {
     char labels[KSD_PATH_MAX];
-    char clean_note[256];
-    char clean_path[KSD_PATH_MAX];
     const char *label = ksd_label(class_id);
     FILE *file;
     const time_t now = time(NULL);
@@ -278,10 +268,6 @@ bool ksd_label_add(
                                         "labels.csv")) {
         return false;
     }
-    sanitise(note, clean_note, sizeof(clean_note));
-    char safe_path[KSD_PATH_MAX];
-    ksd_redact(path, safe_path, sizeof(safe_path));
-    sanitise(safe_path, clean_path, sizeof(clean_path));
     if (gmtime_r(&now, &parts) == NULL) {
         return false;
     }
@@ -291,19 +277,59 @@ bool ksd_label_add(
     if (fd < 0) return false;
     file = fdopen(fd, "a");
     if (file == NULL) { close(fd); return false; }
-    if (ftell(file) == 0) {
-        (void)fprintf(file, "when,file,class,score,verdict,note\n");
+    struct stat info;
+    size_t capacity = strlen(path) + sizeof("***");
+    char *safe = malloc(capacity);
+    bool ok = safe && flock(fd, LOCK_EX) == 0 && fstat(fd, &info) == 0;
+    if (ok) {
+        ksd_redact(path, safe, capacity);
+        ok = (info.st_size || fputs("when,file,class,score,verdict,note\n", file) >= 0)
+             && csv_string(file, when) && fputc(',', file) != EOF && csv_string(file, safe)
+             && fprintf(file, ",%s,%.4f,%s,", label ? label : "?", score,
+                        ksd_verdict_name(verdict)) >= 0
+             && csv_string(file, note ? note : "") && fputc('\n', file) != EOF;
     }
-    (void)fprintf(file, "%s,%s,%s,%.4f,%s,%s\n", when, clean_path,
-                  label != NULL ? label : "?", score,
-                  ksd_verdict_name(verdict), clean_note);
-    return fclose(file) == 0;
+    free(safe);
+    return fclose(file) == 0 && ok;
+}
+
+/* New rows have a quoted timestamp. Legacy writers always emitted a
+ * bare timestamp, so literal quote characters in old paths stay literal.
+ * Only the class and verdict need storage, regardless of the clip size. */
+static bool read_label(FILE *file, int *class_id, ksd_verdict *verdict)
+{
+    char name[32] = "", answer[32] = "";
+    size_t field = 0, length = 0;
+    int c = fgetc(file);
+    if (c == EOF) return false;
+    bool csv = c == '"', quoted = false, at_start = true, valid = true;
+    for (; c != EOF; c = fgetc(file)) {
+        if (csv && c == '"' && (at_start || quoted)) {
+            if (!quoted) { quoted = true; at_start = false; continue; }
+            int next = fgetc(file);
+            if (next != '"') {
+                quoted = false;
+                if (next != EOF) ungetc(next, file);
+                continue;
+            }
+        }
+        if (!quoted && c == '\n') break;
+        if (!quoted && c == ',') { field++; length = 0; at_start = true; continue; }
+        at_start = false;
+        char *value = field == 2 ? name : field == 4 ? answer : NULL;
+        if (value) {
+            if (length + 1 >= sizeof(name)) valid = false;
+            else { value[length++] = (char)c; value[length] = '\0'; }
+        }
+    }
+    *class_id = valid && !quoted && field >= 4 && ksd_verdict_parse(answer, verdict)
+        ? ksd_class_from_name(name) : -1;
+    return true;
 }
 
 bool ksd_label_tally(ksd_tally *per_class, ksd_tally *total)
 {
     char labels[KSD_PATH_MAX];
-    char line[1024];
     FILE *file;
 
     if (per_class == NULL || total == NULL) {
@@ -316,33 +342,13 @@ bool ksd_label_tally(ksd_tally *per_class, ksd_tally *total)
     }
     file = fopen(labels, "r");
     if (file == NULL) {
-        return true;   /* nobody has labelled anything yet */
+        return errno == ENOENT;
     }
-    while (fgets(line, sizeof(line), file) != NULL) {
-        char *fields[6];
-        size_t count = 0u;
-        char *at = line;
-        int class_id;
-        ksd_verdict verdict;
+    int class_id;
+    ksd_verdict verdict;
+    while (read_label(file, &class_id, &verdict)) {
         ksd_tally *bucket;
-
-        while (count < 6u) {
-            char *comma = strchr(at, ',');
-
-            fields[count++] = at;
-            if (comma == NULL) {
-                break;
-            }
-            *comma = '\0';
-            at = comma + 1;
-        }
-        if (count < 5u || strcmp(fields[0], "when") == 0) {
-            continue;
-        }
-        class_id = ksd_class_from_name(fields[2]);
-        if (class_id < 0 || !ksd_verdict_parse(fields[4], &verdict)) {
-            continue;
-        }
+        if (class_id < 0) continue;
         bucket = &per_class[class_id];
         switch (verdict) {
         case KSD_VERDICT_YES: bucket->yes++; total->yes++; break;
@@ -350,6 +356,6 @@ bool ksd_label_tally(ksd_tally *per_class, ksd_tally *total)
         default: bucket->unclear++; total->unclear++; break;
         }
     }
-    (void)fclose(file);
-    return true;
+    bool complete = !ferror(file);
+    return fclose(file) == 0 && complete;
 }

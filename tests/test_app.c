@@ -139,9 +139,8 @@ static bool test_a_note_cannot_break_the_file(void)
             lines++;
         }
         (void)fclose(file);
-        /* A header and exactly one record, however many commas and
-         * newlines were in the note. */
-        CHECK(lines == 2u);
+        /* The quoted multiline note retains its original newline. */
+        CHECK(lines == 3u);
     }
     return true;
 }
