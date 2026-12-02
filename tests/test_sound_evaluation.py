@@ -119,6 +119,31 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(evaluation.matched(intervals, intervals), size)
             self.assertLess(Point.comparisons, 24 * size)
 
+    def test_manifest_changed_during_scoring(self):
+        from unittest.mock import patch
+        data, _ = fixture()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "manifest.json"
+            audio = root / "a.wav"
+            audio.write_bytes(b"fixture")
+            data["recordings"][0].update(duration_s=1, sha256=evaluation.digest(audio),
+                coverage={"dog": [[0, 1]]})
+            path.write_text(json.dumps(data))
+            original = evaluation.digest(path)
+            class Engine:
+                samples = 15600
+                def __init__(self, model):
+                    path.write_text(json.dumps(dict(data, domain="replacement")))
+                def scores(self, window): return [0] * 521
+            classifier = {"Model": Engine, "audio_windows": lambda *a: [(0, [0] * 16000), (16000, [])]}
+            with patch.object(evaluation, "model_identity", return_value={"groups": dict.fromkeys(CLASSES, [0])}), \
+                 patch.object(evaluation, "require_content_authority"), \
+                 patch.object(evaluation.runpy, "run_path", return_value=classifier), \
+                 patch.object(evaluation.importlib.metadata, "version", return_value="fixture"):
+                scores = evaluation.score(path, "model", "development", "deployed")
+            self.assertEqual(scores["manifest_sha256"], original)
+
     def test_event_recall_false_alarm_exposure_and_unknowns(self):
         data, scores = fixture()
         result = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), .05)

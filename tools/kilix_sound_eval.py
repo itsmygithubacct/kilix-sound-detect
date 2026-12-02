@@ -25,7 +25,7 @@ def scorer_identity(scores):
     return copy.deepcopy({name: scores[name] for name in IDENTITY_FIELDS})
 
 
-def read_json(path):
+def json_snapshot(path):
     def unique(pairs):
         out = {}
         for key, value in pairs:
@@ -33,8 +33,10 @@ def read_json(path):
                 raise ValueError("duplicate JSON key")
             out[key] = value
         return out
-    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique,
-                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    raw = Path(path).read_bytes()
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                       parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)))
+    return value, hashlib.sha256(raw).hexdigest()
 
 
 def write_json(path, value):
@@ -56,7 +58,11 @@ def covered(start, end, coverage):
 
 
 def manifest(path):
-    data = read_json(path)
+    return manifest_snapshot(path)[0]
+
+
+def manifest_snapshot(path):
+    data, identity = json_snapshot(path)
     if data["schema"] != SCHEMA or data["classes"] != CLASSES:
         raise ValueError("unsupported manifest schema or ontology")
     if not data.get("annotation_protocol") or not data.get("domain"):
@@ -107,7 +113,7 @@ def manifest(path):
         raise ValueError("calibration candidate grid is empty")
     for value in plan["candidates"]:
         threshold(value)
-    return data
+    return data, identity
 
 
 def score(path, model, split, control, output_path=None):
@@ -124,7 +130,7 @@ def score(path, model, split, control, output_path=None):
 
 
 def score_to(stream, path, model, split, control):
-    data = manifest(path)
+    data, manifest_sha = manifest_snapshot(path)
     identity = model_identity(model)
     require_content_authority()
     tool = Path(__file__).with_name("kilix-listen-classify")
@@ -135,7 +141,7 @@ def score_to(stream, path, model, split, control):
     mapping = {i: identity["groups"][name] for i, name in enumerate(CLASSES)}
     if engine.samples != 15600:
         raise ValueError("unexpected model mapping or input")
-    metadata = {"schema": "kilix.sound-scores/1", "manifest_sha256": digest(path), "split": split,
+    metadata = {"schema": "kilix.sound-scores/1", "manifest_sha256": manifest_sha, "split": split,
             "control": control, "model": identity, "threads": 1,
             "classifier_sha256": digest(tool), "evaluator_sha256": digest(__file__),
             "packages": {name: importlib.metadata.version(name) for name in ("numpy", "ai-edge-litert")},
@@ -362,17 +368,19 @@ def main():
         if name == "evaluate":
             command.add_argument("--config", required=True)
     options = parser.parse_args()
-    data = manifest(options.manifest)
     if options.command == "score":
         score(options.manifest, options.model, options.split, options.control, options.output)
         return 0
-    elif options.command == "calibrate":
-        output = calibrate(data, read_json(options.scores), digest(options.manifest), digest(options.scores))
+    data, manifest_sha = manifest_snapshot(options.manifest)
+    scores, scores_sha = json_snapshot(options.scores)
+    if options.command == "calibrate":
+        output = calibrate(data, scores, manifest_sha, scores_sha)
         with Path(options.threshold_output).open("x", encoding="utf-8") as stream:
             stream.write("# Frozen development selection; not product qualification\n")
             stream.writelines(f"{name}={output['thresholds'][name]:.9g}\n" for name in CLASSES)
     else:
-        output = evaluate(data, read_json(options.scores), read_json(options.config), digest(options.manifest), digest(options.config))
+        config, config_sha = json_snapshot(options.config)
+        output = evaluate(data, scores, config, manifest_sha, config_sha)
     write_json(options.output, output)
     return 0
 
