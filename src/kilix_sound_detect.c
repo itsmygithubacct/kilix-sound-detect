@@ -781,9 +781,14 @@ bool ksd_open(
     fallback_argv[0] = bundled;
     fallback_argv[1] = NULL;
     chosen = options->argv;
-    if (chosen == NULL &&
-        argv_from_env(KSD_CLASSIFIER_ENV, env_storage, sizeof(env_storage),
-                      env_argv, KSD_ARGV_MAX + 1u)) {
+    const char *setting = getenv(KSD_CLASSIFIER_ENV);
+    if (chosen == NULL && setting != NULL && setting[0] != '\0') {
+        if (!argv_from_env(KSD_CLASSIFIER_ENV, env_storage, sizeof(env_storage),
+                           env_argv, KSD_ARGV_MAX + 1u)) {
+            free(listener);
+            errno = E2BIG;
+            return false;
+        }
         chosen = env_argv;
     }
     if (chosen == NULL) {
