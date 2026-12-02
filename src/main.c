@@ -110,6 +110,22 @@ static bool parse(settings *out, int argc, char **argv, int from)
     return out->threshold >= 0.0f && out->threshold <= 1.0f;
 }
 
+static bool open_cli(ksd_listener **listener, const char *source, ksd_options *options)
+{
+    char bundled[KSD_PATH_MAX];
+    const char *argv[] = {bundled, "--strict", NULL};
+    const char *explicit = getenv("KILIX_SOUND_CLASSIFIER");
+    if (explicit == NULL || *explicit == '\0') {
+        ksd_bundled_tool("kilix-listen-classify", bundled, sizeof(bundled));
+        options->argv = argv;
+    }
+    errno = 0;
+    bool ok = ksd_open(listener, source, options);
+    if (!ok && errno == E2BIG)
+        fprintf(stderr, "kilix-listen: invalid KILIX_SOUND_CLASSIFIER command\n");
+    return ok;
+}
+
 /* Raw scores remain available regardless of the event policy. */
 static bool open_wide(ksd_listener **listener, const char *source, float threshold)
 {
@@ -121,7 +137,7 @@ static bool open_wide(ksd_listener **listener, const char *source, float thresho
     if (ksd_paths_file(log_path, sizeof(log_path), "ffmpeg.log")) {
         options.log_path = log_path;
     }
-    return ksd_open(listener, source, &options);
+    return open_cli(listener, source, &options);
 }
 
 /*
@@ -275,7 +291,7 @@ static int command_listen(const char *source, float threshold,
     if (ksd_paths_file(classify_log, sizeof(classify_log), "classify.log")) {
         options.classifier_log_path = classify_log;
     }
-    if (!ksd_open(&listener, source, &options)) {
+    if (!open_cli(&listener, source, &options)) {
         (void)fprintf(stderr, "kilix-listen: cannot start listening\n");
         return 1;
     }

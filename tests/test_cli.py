@@ -53,3 +53,16 @@ sys.stdout.buffer.write(bytes(32000))
         self.assertEqual((self.home / "observation").read_text(), "False True")
         self.assertNotIn("fixture-userinfo", (self.home / "ffmpeg.log").read_text()
                          if (self.home / "ffmpeg.log").exists() else "")
+
+    def test_required_classifier_settings(self):
+        for override in (None, "python3 " + "arg " * 20):
+            if override:
+                self.env["KILIX_SOUND_CLASSIFIER"] = override
+            for args in (("scan",), ("listen",)):
+                render = self.home / "frame.ppm"
+                extra = ["--render", render] if args == ("listen",) else []
+                with self.subTest(override=bool(override), command=args[0]):
+                    result = self.cli(*args, ROOT / "build/test-listen.wav", *extra)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stderr.lower(), "model|classifier|classify.log")
+                    self.assertFalse(render.exists())
