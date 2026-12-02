@@ -66,3 +66,35 @@ sys.stdout.buffer.write(bytes(32000))
                     self.assertNotEqual(result.returncode, 0)
                     self.assertRegex(result.stderr.lower(), "model|classifier|classify.log")
                     self.assertFalse(render.exists())
+
+    def transport(self, *sources):
+        return subprocess.run([ROOT / "build/test-transport", *sources], env=self.env,
+                              text=True, capture_output=True, timeout=12, check=True)
+
+    def test_stall_deadlines(self):
+        decoder = self.home / "ffmpeg"
+        decoder.write_text("""#!/usr/bin/env python3
+import sys, time
+if 'pulse' in sys.argv:
+    time.sleep(6)
+else:
+    sys.stdout.buffer.write(bytes(32000))
+""")
+        decoder.chmod(0o700)
+        self.env.update(PATH=str(self.home) + os.pathsep + self.env["PATH"],
+                        KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
+        result = self.transport("mic", "clip.wav")
+        self.assertIn("audio input timed out", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        classifier = self.home / "chunks.py"
+        classifier.write_text("""import sys, time
+sys.stdin.buffer.read(32000)
+for part in range(4):
+    time.sleep(.4)
+    sys.stdout.buffer.write(bytes(120))
+    sys.stdout.buffer.flush()
+""")
+        self.env["KILIX_SOUND_CLASSIFIER"] = f"python3 {classifier}"
+        result = self.transport("clip.wav")
+        self.assertIn("did not answer in time", result.stdout)
+        self.assertLess(int(result.stdout.split("elapsed=")[1].split()[0]), 1500)
