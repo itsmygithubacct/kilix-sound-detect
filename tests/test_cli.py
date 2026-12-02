@@ -98,3 +98,23 @@ for part in range(4):
         result = self.transport("clip.wav")
         self.assertIn("did not answer in time", result.stdout)
         self.assertLess(int(result.stdout.split("elapsed=")[1].split()[0]), 1500)
+
+    def test_wait_and_readme_example(self):
+        fixture = self.home / "pause.py"
+        fixture.write_text("""import sys, time
+while len(sys.stdin.buffer.read(32000)) == 32000:
+    time.sleep(.08)
+    sys.stdout.buffer.write(bytes(480))
+    sys.stdout.buffer.flush()
+""")
+        self.env["KILIX_SOUND_CLASSIFIER"] = f"python3 {fixture}"
+        wav = ROOT / "build/test-listen.wav"
+        result = self.transport(wav, "wait")
+        self.assertLess(int(result.stdout.split("steps=")[1]), 50)
+        code = (ROOT / "README.md").read_text().split("## Using the library")[1].split("```c\n")[1].split("```")[0]
+        source = self.home / "example.c"
+        source.write_text(code + "\nint main(int n, char **v) { return n == 2 ? listen_for_events(v[1]) : 1; }")
+        binary = self.home / "example"
+        subprocess.run(["cc", "-Iinclude", source, "build/libkilix-sound-detect.a",
+                        "-lm", "-o", binary], check=True)
+        subprocess.run([binary, wav], env=self.env, timeout=5, check=True)

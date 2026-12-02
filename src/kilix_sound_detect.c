@@ -1375,6 +1375,24 @@ int ksd_reply_fd(const ksd_listener *listener)
     return listener == NULL ? -1 : listener->from_child;
 }
 
+int ksd_wait(const ksd_listener *listener, int maximum_ms)
+{
+    if (listener == NULL || listener->broken) return 0;
+    struct pollfd fd = {listener->audio_fd, POLLIN, 0};
+    int64_t deadline = listener->live_source ? listener->audio_deadline_ms : 0;
+    if (listener->writing || listener->awaiting) {
+        fd.fd = listener->writing ? listener->to_child : listener->from_child;
+        fd.events = listener->writing ? POLLOUT : POLLIN;
+        deadline = listener->deadline_ms;
+    }
+    if (deadline) {
+        int64_t left = deadline - now_ms();
+        if (left <= 0) return 0;
+        if (maximum_ms < 0 || left < maximum_ms) maximum_ms = (int)left;
+    }
+    return poll(&fd, 1, maximum_ms);
+}
+
 const float *ksd_scores(const ksd_listener *listener)
 {
     return listener == NULL ? NULL : listener->scores;

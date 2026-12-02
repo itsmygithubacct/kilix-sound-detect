@@ -250,6 +250,10 @@ int ksd_fd(const ksd_listener *listener);
  */
 int ksd_reply_fd(const ksd_listener *listener);
 
+/* Wait for the pending operation or its deadline (maximum_ms < 0: no
+ * caller limit). Call ksd_step after a timeout to process the deadline. */
+int ksd_wait(const ksd_listener *listener, int maximum_ms);
+
 /*
  * Everything the last window scored, thresholded or not: KSD_CLASS_COUNT
  * floats, borrowed until the next step.

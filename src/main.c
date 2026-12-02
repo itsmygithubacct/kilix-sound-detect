@@ -168,7 +168,6 @@ static bool sweep_with(ksd_listener *listener, float threshold, int seconds,
             break;
         }
         if (!ksd_step(listener, heard, KSD_CLASS_COUNT, &count)) {
-            struct pollfd waiting = {ksd_fd(listener), POLLIN, 0};
 
             if (ksd_error(listener) != NULL) {
                 ended_cleanly = strcmp(ksd_error(listener), "the audio ended") == 0;
@@ -177,7 +176,7 @@ static bool sweep_with(ksd_listener *listener, float threshold, int seconds,
                 break;
             }
             /* Woken by audio rather than by a metronome. */
-            (void)poll(&waiting, 1u, 20);
+            (void)ksd_wait(listener, 20);
             continue;
         }
         scores = ksd_scores(listener);
