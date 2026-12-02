@@ -88,6 +88,12 @@ sys.exit(2)
             output = destination / "yamnet.tflite"
             self.assertEqual(output.read_bytes(), source.read_bytes())
             self.assertIn("CC BY-SA 4.0", (destination / "yamnet.tflite.provenance").read_text())
+            note = destination / "yamnet.tflite.provenance"
+            original = note.read_text()
+            note.unlink()
+            with patch.object(runtime, "content_model", return_value=source):
+                self.assertEqual(fetcher["fetch"]("sound", spec, str(destination), False), 0)
+            self.assertEqual(note.read_text(), original)
             with patch.object(runtime, "content_model", side_effect=ValueError("no agreement")), \
                  contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(fetcher["fetch"]("sound", spec, str(destination), True), 1)
@@ -100,6 +106,26 @@ sys.exit(2)
                 self.assertEqual(fetcher["fetch"]("sound", spec, str(destination), True), 1)
             self.assertEqual(output.read_bytes(), source.read_bytes())
             self.assertFalse(list(destination.glob("*.part")))
+
+    def test_managed_weights_and_embedded_labels(self):
+        import zipfile
+        from types import SimpleNamespace
+        load = runpy.run_path(str(ROOT / "tools/kilix-listen-classify"))["load"]
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, KILIX_SOUND_HOME=d):
+            directory = Path(d) / "models"
+            directory.mkdir()
+            model = directory / "yamnet.tflite"
+            with zipfile.ZipFile(model, "w") as archive:
+                archive.writestr("yamnet_label_list.txt", "Speech\nDog\n")
+            model.with_suffix(".labels.txt").write_text("Dog\nSpeech\n")
+            with patch.object(runtime, "MODEL_SHA", runtime.digest(model)), \
+                 patch.object(runtime, "require_content_authority"), \
+                 patch.dict(load.__globals__, Model=lambda _: SimpleNamespace(samples=15600)), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                _, mapping = load(str(model), 0)
+                self.assertEqual(mapping[0], [0])
+                model.write_bytes(b"damaged fixture")
+                self.assertEqual(load(str(model), 0), (None, None))
 
     def test_uncovered_pinned_model_cannot_load_or_score(self):
         classifier = runpy.run_path(str(ROOT / "tools/kilix-listen-classify"))
