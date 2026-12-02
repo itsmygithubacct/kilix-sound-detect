@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -254,6 +255,7 @@ void ksd_bundled_tool(const char *name, char *out, size_t size)
     char self[1024];
     ssize_t length;
     char *slash;
+    struct stat info;
     char beside[1200];
     char in_tools[1200];
 
@@ -270,9 +272,11 @@ void ksd_bundled_tool(const char *name, char *out, size_t size)
     *slash = '\0';
     (void)snprintf(beside, sizeof(beside), "%s/%s", self, name);
     (void)snprintf(in_tools, sizeof(in_tools), "%s/../tools/%s", self, name);
-    if (access(beside, X_OK) == 0 && strlen(beside) < size) {
+    if (stat(beside, &info) == 0 && S_ISREG(info.st_mode) &&
+        access(beside, X_OK) == 0 && strlen(beside) < size) {
         (void)snprintf(out, size, "%s", beside);
-    } else if (access(in_tools, X_OK) == 0 && strlen(in_tools) < size) {
+    } else if (stat(in_tools, &info) == 0 && S_ISREG(info.st_mode) &&
+               access(in_tools, X_OK) == 0 && strlen(in_tools) < size) {
         (void)snprintf(out, size, "%s", in_tools);
     }
 }
