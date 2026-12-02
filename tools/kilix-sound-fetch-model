@@ -71,6 +71,19 @@ def provenance(model, path, url):
     )
 
 
+def write_provenance(model, path):
+    text = provenance(model, path, model["url"])
+    target = path + ".provenance"
+    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".part")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def fetch(name, model, directory, force):
     from kilix_sound_runtime import content_model, require_content_authority
     try:
@@ -82,6 +95,11 @@ def fetch(name, model, directory, force):
     if os.path.exists(path) and not force:
         actual = digest(path)
         if actual == model["sha256"]:
+            try:
+                write_provenance(model, path)
+            except OSError as problem:
+                print(f"{name}: {problem}", file=sys.stderr)
+                return 1
             print(f"{name}: {path} already correct")
             return 0
         print(f"{name}: {path} has sha256 {actual}, expected "
@@ -109,6 +127,7 @@ def fetch(name, model, directory, force):
         os.chmod(temporary, 0o600)
         os.replace(temporary, path)
         temporary = None
+        write_provenance(model, path)
     except (OSError, ValueError) as problem:
         print(f"{name}: {problem}", file=sys.stderr)
         return 1
@@ -116,8 +135,6 @@ def fetch(name, model, directory, force):
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
 
-    with open(path + ".provenance", "w", encoding="utf-8") as note:
-        note.write(provenance(model, path, model["url"]))
     print(f"{name}: {path} ({os.path.getsize(path)} bytes, sha256 verified)")
     return 0
 

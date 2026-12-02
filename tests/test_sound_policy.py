@@ -51,7 +51,7 @@ class PolicyTests(unittest.TestCase):
         class Binary:
             def __init__(self, data=b''):
                 self.buffer = io.BytesIO(data)
-        with patch.dict(main.__globals__, load=lambda *args: (object(), {}),
+        with patch.dict(main.__globals__, load=lambda *args: (type('Fixture', (), {'labels': []})(), {}),
                         model_labels=lambda *args: [], build_mapping=lambda *args: ({}, [])):
             for data, expected in [(b'', 0), (b'incomplete', 1)]:
                 with patch.object(sys, 'argv', ['classifier', '--strict']), \

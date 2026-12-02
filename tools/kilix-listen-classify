@@ -46,34 +46,38 @@ from kilix_sound_common import CLASSES, GROUPS, threshold, thresholds
 MODEL_NAMES = ("yamnet.tflite", "sound.tflite", "sound.onnx")
 
 
-def default_model():
+def model_directory():
     """Where the fetcher puts it, honouring KILIX_SOUND_HOME."""
     home = os.environ.get("KILIX_SOUND_HOME")
     if not home:
         base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
             "~/.local")
         home = os.path.join(base, "gpu_terminal", "kilix-sound-detect")
+    return os.path.join(home, "models")
+
+
+def default_model():
     for name in MODEL_NAMES:
-        candidate = os.path.join(home, "models", name)
+        candidate = os.path.join(model_directory(), name)
         if os.path.exists(candidate):
             return candidate
     return None
 
 
-def model_labels(path):
+def model_labels(path, pinned=False):
     """YAMNet's label list rides inside the .tflite as an appended zip.
 
     A sibling .labels.txt wins if present, so a model without embedded
     metadata is still usable without patching this.
     """
     sibling = os.path.splitext(path)[0] + ".labels.txt"
-    if os.path.exists(sibling):
+    if not pinned and os.path.exists(sibling):
         with open(sibling, "r", encoding="utf-8") as handle:
             return [line.strip() for line in handle if line.strip()]
     try:
         with zipfile.ZipFile(path) as bundle:
             for entry in bundle.namelist():
-                if entry.endswith(".txt"):
+                if entry == "yamnet_label_list.txt" or (not pinned and entry.endswith(".txt")):
                     text = bundle.read(entry).decode("utf-8")
                     return [line.strip() for line in text.splitlines()
                             if line.strip()]
@@ -198,16 +202,22 @@ def load(path, conf):
     try:
         # The pinned model is a Content asset even when reached through this
         # standalone fallback. Custom models keep their existing handling.
-        if not path.endswith(".onnx") and os.path.getsize(path) == 4126810:
+        managed = os.path.abspath(path) == os.path.abspath(os.path.join(model_directory(), MODEL_NAMES[0]))
+        pinned = False
+        if managed or (not path.endswith(".onnx") and os.path.getsize(path) == 4126810):
             from kilix_sound_runtime import MODEL_SHA, digest, require_content_authority
-            if digest(path) == MODEL_SHA:
+            pinned = digest(path) == MODEL_SHA
+            if managed and not pinned:
+                raise ValueError("managed YAMNet SHA256 mismatch; reinstall the verified model")
+            if pinned:
                 require_content_authority()
         model = Model(path)
+        model.labels = model_labels(path, pinned)
     except Exception as problem:                      # noqa: BLE001
         print(f"kilix-listen-classify: {path}: {problem}", file=sys.stderr,
               flush=True)
         return None, None
-    labels = model_labels(path)
+    labels = model.labels
     if not labels:
         print(f"kilix-listen-classify: {path}: no label list; cannot map its "
               "classes onto sound events", file=sys.stderr, flush=True)
@@ -321,13 +331,13 @@ def main():
     policy = thresholds(options.thresholds or os.environ.get("KILIX_SOUND_THRESHOLDS"), conf) if options.wav else None
     path = options.model or default_model()
     model, mapping = load(path, conf)
-    if options.strict and (model is None or build_mapping(model_labels(path))[1]):
+    if options.strict and (model is None or build_mapping(model.labels)[1]):
         return 1
 
     if options.list_classes:
         if mapping is None:
             return 1
-        labels = model_labels(path)
+        labels = model.labels
         for class_id, indices in sorted(mapping.items()):
             names = ", ".join(labels[i] for i in indices)
             print(f"{class_id} {CLASSES[class_id]:8s} {names}")
