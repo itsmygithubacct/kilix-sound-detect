@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -354,6 +355,28 @@ static bool pipe_cloexec(int fds[2])
     return true;
 }
 
+/* ffmpeg's concat demuxer accepts an input URL and per-input options
+ * through a private file descriptor. Quote tokens using ffconcat syntax. */
+static FILE *private_rtsp_input(const char *source)
+{
+    if (strpbrk(source, "\r\n") != NULL) return NULL;
+    FILE *input = tmpfile();
+    if (input == NULL) return NULL;
+    if (fcntl(fileno(input), F_SETFD, FD_CLOEXEC) < 0) goto failed;
+    if (fputs("ffconcat version 1.0\nfile '", input) == EOF) goto failed;
+    for (const char *p = source; *p; p++) {
+        if (*p == '\'') {
+            if (fputs("'\\''", input) == EOF) goto failed;
+        } else if (fputc(*p, input) == EOF) goto failed;
+    }
+    if (fputs("'\noption rtsp_transport tcp\n", input) == EOF ||
+        fseek(input, 0, SEEK_SET) != 0) goto failed;
+    return input;
+failed:
+    fclose(input);
+    return NULL;
+}
+
 static pid_t spawn_ffmpeg(const char *source, const char *log_path,
                           int *out_fd)
 {
@@ -363,8 +386,19 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
     if (!pipe_cloexec(pipes)) {
         return -1;
     }
+    FILE *input = NULL;
+    if ((strncasecmp(source, "rtsp://", 7) == 0 ||
+         strncasecmp(source, "rtsps://", 8) == 0) && strchr(source, '@')) {
+        input = private_rtsp_input(source);
+        if (input == NULL) {
+            close(pipes[0]);
+            close(pipes[1]);
+            return -1;
+        }
+    }
     child = fork();
     if (child < 0) {
+        if (input) fclose(input);
         (void)close(pipes[0]);
         (void)close(pipes[1]);
         return -1;
@@ -372,14 +406,19 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
     if (child == 0) {
         const char *device = NULL;
         char rate[16];
-        char *argv[24];
+        char *argv[32];
         size_t count = 0u;
 
         (void)snprintf(rate, sizeof(rate), "%d", KSD_RATE);
         (void)dup2(pipes[1], STDOUT_FILENO);
         (void)close(pipes[0]);
         (void)close(pipes[1]);
-        if (log_path != NULL) {
+        if (input != NULL) {
+            int null_fd = open("/dev/null", O_WRONLY);
+            if (null_fd < 0 || dup2(null_fd, STDERR_FILENO) < 0 ||
+                dup2(fileno(input), STDIN_FILENO) < 0) _exit(126);
+            if (null_fd != STDERR_FILENO) close(null_fd);
+        } else if (log_path != NULL) {
             const int log = open(log_path, O_WRONLY | O_CREAT | O_APPEND,
                                  0600);
 
@@ -400,7 +439,16 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         argv[count++] = (char *)"-loglevel";
         argv[count++] = (char *)"warning";
         argv[count++] = (char *)"-nostdin";
-        if (source_is_microphone(source, &device)) {
+        if (input != NULL) {
+            argv[count++] = (char *)"-f";
+            argv[count++] = (char *)"concat";
+            argv[count++] = (char *)"-safe";
+            argv[count++] = (char *)"0";
+            argv[count++] = (char *)"-protocol_whitelist";
+            argv[count++] = (char *)"pipe,rtp,tcp,udp,tls,crypto";
+            argv[count++] = (char *)"-i";
+            argv[count++] = (char *)"pipe:0";
+        } else if (source_is_microphone(source, &device)) {
             argv[count++] = (char *)"-f";
             argv[count++] = (char *)"pulse";
             argv[count++] = (char *)"-i";
@@ -442,6 +490,7 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         _exit(127);
     }
     (void)close(pipes[1]);
+    if (input) fclose(input);
     *out_fd = pipes[0];
     return child;
 }
