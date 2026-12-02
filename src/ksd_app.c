@@ -274,7 +274,9 @@ bool ksd_label_add(
         return false;
     }
     sanitise(note, clean_note, sizeof(clean_note));
-    sanitise(path, clean_path, sizeof(clean_path));
+    char safe_path[KSD_PATH_MAX];
+    ksd_redact(path, safe_path, sizeof(safe_path));
+    sanitise(safe_path, clean_path, sizeof(clean_path));
     if (gmtime_r(&now, &parts) == NULL) {
         return false;
     }
