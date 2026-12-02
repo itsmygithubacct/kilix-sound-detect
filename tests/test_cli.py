@@ -48,7 +48,8 @@ sys.stdout.buffer.write(bytes(32000))
         decoder.chmod(0o700)
         self.env.update(PATH=str(self.home) + os.pathsep + os.environ["PATH"],
                         KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
-        result = self.cli("scan", "rtsp://fixture-userinfo@example.invalid/audio")
+        result = self.cli("scan", "rtsp://fixture-userinfo@example.invalid/audio",
+                          preexec_fn=lambda: os.close(0))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / "observation").read_text(), "False True")
         self.assertNotIn("fixture-userinfo", (self.home / "ffmpeg.log").read_text()
@@ -118,3 +119,24 @@ while len(sys.stdin.buffer.read(32000)) == 32000:
         subprocess.run(["cc", "-Iinclude", source, "build/libkilix-sound-detect.a",
                         "-lm", "-o", binary], check=True)
         subprocess.run([binary, wav], env=self.env, timeout=5, check=True)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and Path("/proc/self/fd").exists(),
+                         "Linux process descriptors required")
+    def test_process_identity_is_held_from_launch(self):
+        try:
+            probe = os.pidfd_open(os.getpid())
+        except OSError:
+            self.skipTest("process descriptors unavailable")
+        os.close(probe)
+        self.env["KILIX_SOUND_CLASSIFIER"] = "python3 tests/fake_classify.py"
+        result = self.transport(ROOT / "build/test-listen.wav", "handles")
+        self.assertIn("opened=2 closed=0", result.stdout)
+
+    def test_host_descriptors_and_child_ownership(self):
+        self.env["KILIX_SOUND_CLASSIFIER"] = "python3 tests/fake_classify.py"
+        result = self.cli("scan", ROOT / "build/test-listen.wav", preexec_fn=lambda: os.close(0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.env["KILIX_SOUND_CLASSIFIER"] = "true"
+        result = self.transport("missing-file.wav", "reaped")
+        self.assertIn("handler=1", result.stdout)
+        self.assertLess(int(result.stdout.split("close_ms=")[1]), 500)

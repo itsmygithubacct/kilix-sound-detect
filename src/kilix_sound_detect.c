@@ -7,6 +7,7 @@
  * fault: whatever is using this should keep working deaf rather than stop.
  */
 
+#define _GNU_SOURCE
 #include "kilix_sound_detect.h"
 
 #include <errno.h>
@@ -16,6 +17,10 @@
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
+#include <pthread.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +47,8 @@
 struct ksd_listener {
     pid_t ffmpeg;
     pid_t classifier;
+    int decoder_handle;
+    int classifier_handle;
     int audio_fd;
     int to_child;
     int from_child;
@@ -349,12 +356,45 @@ static bool source_is_microphone(const char *source, const char **device)
  */
 static bool pipe_cloexec(int fds[2])
 {
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+#else
     if (pipe(fds) != 0) {
+#endif
         return false;
     }
-    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    for (int i = 0; i < 2; ++i) {
+        if (fds[i] <= STDERR_FILENO) {
+            int copy = fcntl(fds[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (copy < 0) goto failed;
+            close(fds[i]);
+            fds[i] = copy;
+        } else if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0) goto failed;
+    }
     return true;
+failed:
+    close(fds[0]);
+    close(fds[1]);
+    return false;
+}
+ 
+static ssize_t write_request(int fd, const void *data, size_t size)
+{
+    sigset_t mask, original, pending;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGPIPE);
+    int error = pthread_sigmask(SIG_BLOCK, &mask, &original);
+    if (error) { errno = error; return -1; }
+    sigpending(&pending);
+    ssize_t written = write(fd, data, size);
+    int saved = errno;
+    if (written < 0 && saved == EPIPE && !sigismember(&pending, SIGPIPE)) {
+        struct timespec zero = {0, 0};
+        while (sigtimedwait(&mask, NULL, &zero) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &original, NULL);
+    errno = saved;
+    return written;
 }
 
 /* ffmpeg's concat demuxer accepts an input URL and per-input options
@@ -364,6 +404,13 @@ static FILE *private_rtsp_input(const char *source)
     if (strpbrk(source, "\r\n") != NULL) return NULL;
     FILE *input = tmpfile();
     if (input == NULL) return NULL;
+    if (fileno(input) <= STDERR_FILENO) {
+        int fd = fcntl(fileno(input), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        fclose(input);
+        if (fd < 0) return NULL;
+        input = fdopen(fd, "w+");
+        if (!input) { close(fd); return NULL; }
+    }
     if (fcntl(fileno(input), F_SETFD, FD_CLOEXEC) < 0) goto failed;
     if (fputs("ffconcat version 1.0\nfile '", input) == EOF) goto failed;
     for (const char *p = source; *p; p++) {
@@ -379,8 +426,69 @@ failed:
     return NULL;
 }
 
+/* Hold the child at a private gate until its process handle is acquired.
+ * A host SIGCHLD handler may collect it immediately after it starts. */
+static pid_t fork_owned(int *handle)
+{
+    *handle = -1;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+    int gate[2];
+    if (!pipe_cloexec(gate)) return -1;
+    pid_t child = fork();
+    if (child == 0) {
+        char ok;
+        ssize_t n;
+        close(gate[1]);
+        do { n = read(gate[0], &ok, 1); } while (n < 0 && errno == EINTR);
+        close(gate[0]);
+        if (n != 1) _exit(127);
+        return 0;
+    }
+    close(gate[0]);
+    if (child > 0) {
+        int fd = (int)syscall(SYS_pidfd_open, child, 0);
+        bool usable = fd >= 0;
+        bool unsupported = !usable && (errno == ENOSYS || errno == EPERM);
+        if (usable && fd <= STDERR_FILENO) {
+            int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            close(fd);
+            fd = copy;
+            usable = fd >= 0;
+        }
+        if (usable) {
+            /* Linux added P_PIDFD (idtype 3) one release after pidfd_open. */
+            siginfo_t info = {0};
+            int rc;
+            do { rc = waitid((idtype_t)3, (id_t)fd, &info, WEXITED | WNOHANG | WNOWAIT); }
+            while (rc < 0 && errno == EINTR);
+            if (rc < 0) {
+                unsupported = errno == EINVAL || errno == ENOSYS || errno == EPERM;
+                usable = false;
+                close(fd);
+                fd = -1;
+            }
+        }
+        ssize_t sent = -1;
+        if (usable || unsupported) {
+            do { sent = write_request(gate[1], "x", 1); } while (sent < 0 && errno == EINTR);
+        }
+        if (sent != 1) {
+            close(gate[1]);
+            if (fd >= 0) close(fd);
+            while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+            return -1;
+        }
+        *handle = fd;
+    }
+    close(gate[1]);
+    return child;
+#else
+    return fork();
+#endif
+}
+
 static pid_t spawn_ffmpeg(const char *source, const char *log_path,
-                          int *out_fd)
+                          int *out_fd, int *child_handle)
 {
     int pipes[2];
     pid_t child;
@@ -398,7 +506,7 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
             return -1;
         }
     }
-    child = fork();
+    child = fork_owned(child_handle);
     if (child < 0) {
         if (input) fclose(input);
         (void)close(pipes[0]);
@@ -416,9 +524,9 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         (void)close(pipes[0]);
         (void)close(pipes[1]);
         if (input != NULL) {
+            if (dup2(fileno(input), STDIN_FILENO) < 0) _exit(126);
             int null_fd = open("/dev/null", O_WRONLY);
-            if (null_fd < 0 || dup2(null_fd, STDERR_FILENO) < 0 ||
-                dup2(fileno(input), STDIN_FILENO) < 0) _exit(126);
+            if (null_fd < 0 || dup2(null_fd, STDERR_FILENO) < 0) _exit(126);
             if (null_fd != STDERR_FILENO) close(null_fd);
         } else if (log_path != NULL) {
             const int log = open(log_path, O_WRONLY | O_CREAT | O_APPEND,
@@ -426,14 +534,14 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 
             if (log >= 0) {
                 (void)dup2(log, STDERR_FILENO);
-                (void)close(log);
+                if (log != STDERR_FILENO) (void)close(log);
             }
         } else {
             const int null_fd = open("/dev/null", O_WRONLY);
 
             if (null_fd >= 0) {
                 (void)dup2(null_fd, STDERR_FILENO);
-                (void)close(null_fd);
+                if (null_fd != STDERR_FILENO) (void)close(null_fd);
             }
         }
         argv[count++] = (char *)"ffmpeg";
@@ -479,10 +587,7 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         argv[count++] = (char *)"1";
         argv[count++] = (char *)"-";
         argv[count] = NULL;
-        /* The parent ignores SIGPIPE for its own writes, and an ignored
-         * disposition would survive the exec.  The child gets the default
-         * it was written against, and the same one every time - not one
-         * disposition for the first listener and another for the rest. */
+        /* External programs receive their normal broken-pipe behavior. */
         (void)signal(SIGPIPE, SIG_DFL);
         (void)execvp("ffmpeg", argv);
         /* Same reasoning as the classifier: the log is the only place
@@ -499,7 +604,7 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
 
 /* -------------------------------- lifetime ------------------------------- */
 
-static void reap(pid_t child);
+static void reap(pid_t child, int *handle);
 static int64_t now_ms(void);
 
 static void set_audio_deadline(ksd_listener *listener, const char *source)
@@ -785,6 +890,8 @@ bool ksd_open(
     listener->timeout_ms =
         (options->timeout_seconds > 0 ? options->timeout_seconds : 5) * 1000;
     listener->audio_fd = -1;
+    listener->decoder_handle = -1;
+    listener->classifier_handle = -1;
     listener->to_child = -1;
     listener->from_child = -1;
 
@@ -849,7 +956,7 @@ bool ksd_open(
         free(listener);
         return false;
     }
-    listener->classifier = fork();
+    listener->classifier = fork_owned(&listener->classifier_handle);
     if (listener->classifier < 0) {
         (void)close(to_child[0]); (void)close(to_child[1]);
         (void)close(from_child[0]); (void)close(from_child[1]);
@@ -869,7 +976,7 @@ bool ksd_open(
 
             if (log >= 0) {
                 (void)dup2(log, STDERR_FILENO);
-                (void)close(log);
+                if (log != STDERR_FILENO) (void)close(log);
             }
         }
         (void)close(to_child[0]); (void)close(to_child[1]);
@@ -922,7 +1029,7 @@ bool ksd_open(
              */
             (void)close(to_child[1]);
             (void)close(from_child[0]);
-            reap(listener->classifier);
+            reap(listener->classifier, &listener->classifier_handle);
             free(listener);
             return false;
         }
@@ -947,23 +1054,12 @@ bool ksd_open(
     listener->ffmpeg = spawn_ffmpeg(source,
                                     listener->has_log ? listener->log_path
                                                       : NULL,
-                                    &listener->audio_fd);
+                                    &listener->audio_fd, &listener->decoder_handle);
     if (listener->ffmpeg < 0) {
         ksd_close(listener);
         return false;
     }
-    /*
-     * A classifier that dies mid-write must not take this process with
-     * it; the failed write is the signal.
-     *
-     * This is process-wide, on purpose, and part of the contract of
-     * opening a listener: a library that writes into pipes owned by
-     * children it cannot vouch for has no business leaving the default
-     * kill-on-EPIPE in force.  Children spawned here are put back to the
-     * default before their exec, so only this process is affected.
-     */
     set_audio_deadline(listener, source);
-    (void)signal(SIGPIPE, SIG_IGN);
     *out = listener;
     return true;
 }
@@ -978,24 +1074,52 @@ bool ksd_open(
  * child that had to be killed, so the wait is bounded and then it is not
  * a request any more.
  */
-static void reap(pid_t child)
+static pid_t wait_owned(pid_t child, int handle, bool *clean, int flags)
 {
-    int status;
-
-    if (child <= 0) {
-        return;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+    if (handle >= 0) {
+        siginfo_t info = {0};
+        if (waitid((idtype_t)3, (id_t)handle, &info, WEXITED | flags) < 0) return -1;
+        if (clean) *clean = info.si_code == CLD_EXITED && info.si_status == 0;
+        return info.si_pid;
     }
+#else
+    (void)handle;
+#endif
+    int status = 0;
+    pid_t state = waitpid(child, &status, flags);
+    if (clean) *clean = state == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return state;
+}
+
+static void reap(pid_t child, int *fd)
+{
+    if (child <= 0) return;
+    int handle = *fd;
+    pid_t state;
+    do { state = wait_owned(child, handle, NULL, WNOHANG); } while (state < 0 && errno == EINTR);
+    if (state != 0) goto done;
+#if defined(SYS_pidfd_send_signal)
+    if (handle >= 0) (void)syscall(SYS_pidfd_send_signal, handle, SIGTERM, NULL, 0);
+    else
+#endif
     (void)kill(child, SIGTERM);
     for (int waited = 0; waited < 2000; waited += 20) {
         struct timespec pause = {0, 20 * 1000 * 1000};
 
-        if (waitpid(child, &status, WNOHANG) == child) {
-            return;
-        }
+        state = wait_owned(child, handle, NULL, WNOHANG);
+        if (state == child || (state < 0 && errno == ECHILD)) goto done;
         (void)nanosleep(&pause, NULL);
     }
+#if defined(SYS_pidfd_send_signal)
+    if (handle >= 0) (void)syscall(SYS_pidfd_send_signal, handle, SIGKILL, NULL, 0);
+    else
+#endif
     (void)kill(child, SIGKILL);
-    (void)waitpid(child, &status, 0);
+    while (wait_owned(child, handle, NULL, 0) < 0 && errno == EINTR) {}
+done:
+    if (handle >= 0) close(handle);
+    *fd = -1;
 }
 
 void ksd_close(ksd_listener *listener)
@@ -1006,8 +1130,8 @@ void ksd_close(ksd_listener *listener)
     if (listener->audio_fd >= 0) { (void)close(listener->audio_fd); }
     if (listener->to_child >= 0) { (void)close(listener->to_child); }
     if (listener->from_child >= 0) { (void)close(listener->from_child); }
-    reap(listener->ffmpeg);
-    reap(listener->classifier);
+    reap(listener->ffmpeg, &listener->decoder_handle);
+    reap(listener->classifier, &listener->classifier_handle);
     free(listener);
 }
 
@@ -1026,7 +1150,7 @@ bool ksd_reopen(ksd_listener *listener, const char *source)
         (void)close(listener->audio_fd);
         listener->audio_fd = -1;
     }
-    reap(listener->ffmpeg);
+    reap(listener->ffmpeg, &listener->decoder_handle);
     (void)memset(listener->window, 0, sizeof(listener->window));
     (void)memset(listener->scores, 0, sizeof(listener->scores));
     listener->filled = 0u;
@@ -1038,7 +1162,7 @@ bool ksd_reopen(ksd_listener *listener, const char *source)
     listener->ffmpeg = spawn_ffmpeg(source,
                                     listener->has_log ? listener->log_path
                                                       : NULL,
-                                    &listener->audio_fd);
+                                    &listener->audio_fd, &listener->decoder_handle);
     if (listener->ffmpeg < 0) {
         return fail(listener, "the audio cannot be opened");
     }
@@ -1184,7 +1308,7 @@ static bool push(ksd_listener *listener)
     const size_t want = sizeof(listener->window);
 
     while (listener->write_offset < want) {
-        const ssize_t put = write(listener->to_child,
+        const ssize_t put = write_request(listener->to_child,
                                   raw + listener->write_offset,
                                   want - listener->write_offset);
 
@@ -1295,11 +1419,13 @@ bool ksd_step(
             /* EOF is successful only when the decoder exited successfully.
              * Reap without blocking a live caller; retry while it is exiting. */
             {
-                int status = 0;
-                pid_t ended = waitpid(listener->ffmpeg, &status, WNOHANG);
+                bool clean = false;
+                pid_t ended = wait_owned(listener->ffmpeg, listener->decoder_handle, &clean, WNOHANG);
                 if (ended == 0 || (ended < 0 && errno == EINTR)) return false;
                 listener->ffmpeg = 0;
-                if (ended < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                if (listener->decoder_handle >= 0) close(listener->decoder_handle);
+                listener->decoder_handle = -1;
+                if (ended < 0 || !clean)
                     return fail(listener, "audio decoder failed");
             }
             return fail(listener, "the audio ended");
@@ -1333,7 +1459,7 @@ bool ksd_step(
                 return collect(listener, events, capacity, count);
             }
             while (offset < want) {
-                const ssize_t put = write(listener->to_child, raw + offset,
+                const ssize_t put = write_request(listener->to_child, raw + offset,
                                           want - offset);
 
                 if (put > 0) {

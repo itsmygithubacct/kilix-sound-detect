@@ -138,9 +138,6 @@ static bool run(char *const argv[])
             (void)dup2(null_fd, STDOUT_FILENO);
             (void)close(null_fd);
         }
-        /* Opening a listener leaves SIGPIPE ignored in this process, and
-         * ignored survives exec; a player killed mid-pipe should die the
-         * ordinary way, not linger. */
         (void)signal(SIGPIPE, SIG_DFL);
         (void)execvp(argv[0], argv);
         _exit(127);
