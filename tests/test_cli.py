@@ -237,3 +237,17 @@ sys.stdout.buffer.flush()
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         subprocess.run([targets[-1]], check=True)
+
+    def test_label_score_validation(self):
+        import csv
+        for score in ("", "bad", "0.4extra", "nan", "inf", "-0.1", "1.01"):
+            with self.subTest(score=score):
+                result = self.cli("label", "clip.wav", "yes", "--class", "dog", "--score", score)
+                self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / "labels.csv").exists())
+        self.env["KILIX_SOUND_CLASSIFIER"] = "python3 tests/fake_classify.py"
+        for score in ("0", ".75", "1"):
+            result = self.cli("label", ROOT / "build/test-listen.wav", "yes", "--score", score)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        with (self.home / "labels.csv").open(newline="") as stream:
+            self.assertEqual([float(row["score"]) for row in csv.DictReader(stream)], [0, .75, 1])
