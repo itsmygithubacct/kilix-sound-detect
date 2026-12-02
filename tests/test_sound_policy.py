@@ -30,7 +30,7 @@ class PolicyTests(unittest.TestCase):
     def test_wav_marker_obeys_scalar_and_event_policy(self):
         classifier = runpy.run_path(str(ROOT / "tools/kilix-listen-classify"))
         command = classifier["command_wav"]
-        command.__globals__["read_wav"] = lambda *args: [0] * 16000
+        command.__globals__["audio_windows"] = lambda *args: [(0, [0] * 16000)]
         command.__globals__["classify"] = lambda *args: [(2, .8), (0, .4)]
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream):

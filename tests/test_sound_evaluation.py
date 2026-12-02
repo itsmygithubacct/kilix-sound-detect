@@ -46,6 +46,52 @@ class EvaluationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "audio"):
                 evaluation.manifest(path)
 
+    def test_score_memory_and_timeline(self):
+        import tracemalloc
+        import wave
+        from unittest.mock import patch
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy required for waveform evaluation")
+        classifier = evaluation.runpy.run_path(str(Path(evaluation.__file__).with_name("kilix-listen-classify")))
+        class Engine:
+            samples = 15600
+            def __init__(self, path): pass
+            def scores(self, window): return np.zeros(521)
+        classifier["Model"] = Engine
+        identity = {"groups": {name: [i] for i, name in enumerate(CLASSES)}}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            peaks = []
+            for seconds in (2, 40):
+                audio = root / "audio.wav"
+                with wave.open(str(audio), "wb") as wav:
+                    wav.setparams((1, 2, 16000, 0, "NONE", "PCM"))
+                    for _ in range(seconds): wav.writeframesraw(bytes(32000))
+                data, _ = fixture()
+                data["recordings"][0].update(duration_s=seconds, audio=audio.name,
+                    sha256=evaluation.digest(audio), coverage={"dog": [[0, seconds]]})
+                path = root / "manifest.json"
+                path.write_text(json.dumps(data))
+                out = root / f"scores-{seconds}.json"
+                with patch.object(evaluation, "model_identity", return_value=identity), \
+                     patch.object(evaluation, "require_content_authority"), \
+                     patch.object(evaluation.runpy, "run_path", return_value=classifier), \
+                     patch.object(evaluation.importlib.metadata, "version", return_value="fixture"), \
+                     patch.object(sys, "argv", ["evaluate", "score", "--manifest", str(path),
+                         "--split", "development", "--control", "overlap", "--model", "fixture", "--output", str(out)]):
+                    tracemalloc.start()
+                    try:
+                        evaluation.main()
+                        peaks.append(tracemalloc.get_traced_memory()[1])
+                    finally:
+                        tracemalloc.stop()
+                frames = json.loads(out.read_text())["records"][0]["frames"]
+                self.assertEqual([f["decision_time"] for f in frames],
+                                 [1 + i / 2 for i in range(2 * seconds - 1)])
+            self.assertLess(peaks[1], peaks[0] + 2_000_000)
+
     def test_event_recall_false_alarm_exposure_and_unknowns(self):
         data, scores = fixture()
         result = evaluation.metrics(data, scores, dict.fromkeys(CLASSES, .5), .05)
