@@ -564,9 +564,15 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
             argv[count++] = (char *)"-safe";
             argv[count++] = (char *)"0";
             argv[count++] = (char *)"-protocol_whitelist";
-            argv[count++] = (char *)(input != NULL
+            /* FFmpeg checks no TLS certificate.  An rtsps camera given
+             * here directly was the caller's choice (kilix-nvr relays a
+             * verified one as plain rtsp); a plain one must not be
+             * redirected into TLS nobody checks. */
+            argv[count++] = (char *)(input == NULL
+                                         ? "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
+                                     : strncasecmp(source, "rtsps://", 8) == 0
                                          ? "pipe,rtsp,rtsps,rtp,tcp,udp,tls,crypto"
-                                         : "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto");
+                                         : "pipe,rtsp,rtp,tcp,udp");
             argv[count++] = (char *)"-i";
             argv[count++] = (char *)(input != NULL ? "pipe:0" : source);
         } else if (source_is_microphone(source, &device)) {
@@ -585,6 +591,8 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
             if (strncmp(source, "rtsp://", 7) == 0) {
                 argv[count++] = (char *)"-rtsp_transport";
                 argv[count++] = (char *)"tcp";
+                argv[count++] = (char *)"-protocol_whitelist";
+                argv[count++] = (char *)"rtsp,rtp,tcp,udp";
             }
             argv[count++] = (char *)"-i";
             argv[count++] = (char *)source;

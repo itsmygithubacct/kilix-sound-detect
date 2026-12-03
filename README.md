@@ -65,8 +65,16 @@ cannot. Two places deciding what counts is one place too many.
 for this machine's default input. That is not a convenience — it is what makes
 the whole path testable without hardware, and the test suite uses it.
 
-**A URL is never printed.** RTSP urls carry `user:password@`, so everything
-that would show one goes through `ksd_redact()` first, and the tests check it.
+**A URL is never printed.** RTSP urls carry `user:password@` or an access
+token in the query, so everything that would show one goes through
+`ksd_redact()` first, and the tests check it. Such a URL reaches ffmpeg on
+stdin, never in its arguments.
+
+**ffmpeg checks no TLS certificate.** A plain `rtsp://` source may use only
+rtsp, rtp, tcp and udp, so a redirect cannot lead it into unchecked TLS. An
+`rtsps://` source is opened as given, without a certificate check: verify it
+in front, as kilix-nvr does by relaying a checked camera through kilix-rtsp
+as loopback `rtsp://`.
 
 ## The model
 

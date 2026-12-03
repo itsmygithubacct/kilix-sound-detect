@@ -62,6 +62,32 @@ sys.stdout.buffer.write(bytes(32000))
                 self.assertNotIn("fixture-userinfo", (self.home / "ffmpeg.log").read_text()
                                  if (self.home / "ffmpeg.log").exists() else "")
 
+    def test_plain_rtsp_cannot_reach_unchecked_tls(self):
+        """FFmpeg does not verify TLS certificates; a redirect must not lead there."""
+        decoder = self.home / "ffmpeg"
+        decoder.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+allowed = args[args.index('-protocol_whitelist') + 1] if '-protocol_whitelist' in args else 'any'
+with open(Path(os.environ['KILIX_SOUND_HOME'], 'whitelists'), 'a') as out:
+    out.write(allowed + '\\n')
+sys.stdout.buffer.write(bytes(32000))
+""")
+        decoder.chmod(0o700)
+        self.env.update(PATH=str(self.home) + os.pathsep + os.environ["PATH"],
+                        KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
+        for source in ("rtsp://example.invalid/audio",
+                       "rtsp://fixture-userinfo@example.invalid/audio"):
+            result = self.cli("scan", source, preexec_fn=lambda: os.close(0))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        allowed = (self.home / "whitelists").read_text().split()
+        self.assertEqual(len(allowed), 2)
+        for protocols in allowed:
+            names = protocols.split(",")
+            self.assertIn("rtsp", names)
+            self.assertFalse({"any", "tls", "rtsps", "https", "crypto"} & set(names), protocols)
+
     def test_required_classifier_settings(self):
         for override in (None, "python3 " + "arg " * 20):
             if override:
