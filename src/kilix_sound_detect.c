@@ -504,8 +504,10 @@ static pid_t spawn_ffmpeg(const char *source, const char *log_path,
         return -1;
     }
     FILE *input = NULL;
+    /* A login or a query-string token: either is a credential. */
     if ((strncasecmp(source, "rtsp://", 7) == 0 ||
-         strncasecmp(source, "rtsps://", 8) == 0) && strchr(source, '@')) {
+         strncasecmp(source, "rtsps://", 8) == 0) &&
+        strpbrk(source, "@?") != NULL) {
         input = private_rtsp_input(source);
         if (input == NULL) {
             close(pipes[0]);

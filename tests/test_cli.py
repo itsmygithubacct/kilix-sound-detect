@@ -48,12 +48,15 @@ sys.stdout.buffer.write(bytes(32000))
         decoder.chmod(0o700)
         self.env.update(PATH=str(self.home) + os.pathsep + os.environ["PATH"],
                         KILIX_SOUND_CLASSIFIER="python3 tests/fake_classify.py")
-        result = self.cli("scan", "rtsp://fixture-userinfo@example.invalid/audio",
-                          preexec_fn=lambda: os.close(0))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.home / "observation").read_text(), "False True")
-        self.assertNotIn("fixture-userinfo", (self.home / "ffmpeg.log").read_text()
-                         if (self.home / "ffmpeg.log").exists() else "")
+        # A login, or an access token carried in the query instead.
+        for source in ("rtsp://fixture-userinfo@example.invalid/audio",
+                       "rtsp://example.invalid/audio?token=fixture-userinfo"):
+            with self.subTest(source=source):
+                result = self.cli("scan", source, preexec_fn=lambda: os.close(0))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.home / "observation").read_text(), "False True")
+                self.assertNotIn("fixture-userinfo", (self.home / "ffmpeg.log").read_text()
+                                 if (self.home / "ffmpeg.log").exists() else "")
 
     def test_required_classifier_settings(self):
         for override in (None, "python3 " + "arg " * 20):
