@@ -23,13 +23,17 @@ class CliTests(unittest.TestCase):
 
     def test_private_source_identifier(self):
         private = "fixture-userinfo"
-        source = f"rtsp://{private}@example.invalid/audio"
-        result = self.cli("label", source, "yes", "--class", "dog")
-        self.assertEqual(result.returncode, 0)
-        self.assertNotIn(private, (self.home / "labels.csv").read_text())
-        for command in (result, self.cli("play", source), self.cli("audition", source)):
-            self.assertNotIn(private, command.stdout + command.stderr)
-            self.assertIn("example.invalid/audio", command.stdout + command.stderr)
+        # A login, or an access token carried in the query instead.
+        for source in (f"rtsp://{private}@example.invalid/audio",
+                       f"rtsp://example.invalid/audio?token={private}"):
+            with self.subTest(source=source):
+                result = self.cli("label", source, "yes", "--class", "dog")
+                self.assertEqual(result.returncode, 0)
+                self.assertNotIn(private, (self.home / "labels.csv").read_text())
+                for command in (result, self.cli("play", source),
+                                self.cli("audition", source)):
+                    self.assertNotIn(private, command.stdout + command.stderr)
+                    self.assertIn("example.invalid/audio", command.stdout + command.stderr)
 
     def test_private_decoder_input(self):
         decoder = self.home / "ffmpeg"

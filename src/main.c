@@ -677,6 +677,9 @@ static int selftest(void)
     TEST("a url is redacted", strstr(safe, "secret") == NULL &&
                                   strstr(safe, "someone") == NULL &&
                                   strstr(safe, "192.0.2.10") != NULL);
+    ksd_redact("rtsp://192.0.2.10/stream1?token=secret", safe, sizeof(safe));
+    TEST("a query token is redacted", strstr(safe, "secret") == NULL &&
+                                          strstr(safe, "192.0.2.10/stream1") != NULL);
     ksd_redact("/tmp/a file.wav", safe, sizeof(safe));
     TEST("a path is left alone", strcmp(safe, "/tmp/a file.wav") == 0);
 

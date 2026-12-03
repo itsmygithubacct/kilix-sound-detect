@@ -83,14 +83,20 @@ void ksd_redact(const char *source, char *out, size_t size)
         return;
     }
     scheme_end = strstr(source, "://");
-    at = strrchr(source, '@');
-    if (scheme_end == NULL || at == NULL || at < scheme_end) {
+    if (scheme_end == NULL) {
         (void)snprintf(out, size, "%s", source);
         return;
     }
     /* Everything between the scheme and the last @ is the credential. */
-    (void)snprintf(out, size, "%.*s://***@%s",
-                   (int)(scheme_end - source), source, at + 1);
+    at = strrchr(source, '@');
+    const bool login = at != NULL && at > scheme_end;
+    const char *rest = login ? at + 1 : scheme_end + 3;
+    /* A query is where cameras put access tokens instead. */
+    const char *query = strchr(rest, '?');
+    (void)snprintf(out, size, "%.*s://%s%.*s%s",
+                   (int)(scheme_end - source), source, login ? "***@" : "",
+                   (int)(query != NULL ? (size_t)(query - rest) : strlen(rest)),
+                   rest, query != NULL ? "?***" : "");
 }
 
 /* -------------------------------- playback ------------------------------- */
